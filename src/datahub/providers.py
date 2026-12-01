@@ -14,8 +14,10 @@ import sqlite3
 import subprocess
 import sysconfig
 import tempfile
+import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
+from time import monotonic
 from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urljoin, urlsplit
@@ -25,6 +27,7 @@ from . import catalog
 from .config import Config, folder_name, resolve_config
 from .hardware import GIB, HardwareProfile
 from .ollama_search import OllamaCard, parse_search_html
+from .progress import ProgressCallback, PullProgress
 from .scoring import FITS, ModelSpec, QuantTier, parse_parameters, score_model
 
 HF = "https://huggingface.co"
@@ -415,13 +418,17 @@ def _openml_page(options, cursor, page_size):
     return items, str(offset + len(rows)) if len(rows) >= page_size else None
 
 
-def _command(name: str, *arguments: str, timeout: int | None = None) -> str:
+def _executable(name: str) -> str:
     scripts = Path(sysconfig.get_path("scripts"))
     candidate = scripts / (f"{name}.exe" if os.name == "nt" else name)
     executable = str(candidate) if candidate.is_file() else shutil.which(name)
     if not executable:
         raise ValueError(f"{name} CLI is required")
-    result = subprocess.run([executable, *arguments], capture_output=True, text=True, timeout=timeout, check=False)
+    return executable
+
+
+def _command(name: str, *arguments: str, timeout: int | None = None) -> str:
+    result = subprocess.run([_executable(name), *arguments], capture_output=True, text=True, timeout=timeout, check=False)
     if result.returncode:
         message = result.stderr.strip() or result.stdout.strip()
         raise ValueError(f"{name} failed: {message or result.returncode}")
@@ -504,13 +511,95 @@ def default_folder(item: SearchItem) -> str:
     return re.sub(r"[^a-z0-9.-]+", "-", name.lower()).strip(".-") or item.source
 
 
-def _copy_url(url: str, path: Path, token: str | None = None):
+_TERMINAL_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_PERCENT = re.compile(r"(?<![\d.])(\d{1,3})%")
+
+
+def _pull_command(name: str, *arguments: str, progress: ProgressCallback | None,
+                  native_progress: bool) -> None:
+    if progress is None and not native_progress:
+        _command(name, *arguments)
+        return
+    command = [_executable(name), *arguments]
+    if native_progress:
+        result = subprocess.run(command, check=False)
+        if result.returncode:
+            raise ValueError(f"{name} failed (exit {result.returncode})")
+        return
+    assert progress is not None
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, errors="replace", bufsize=1) as child:
+        assert child.stdout is not None
+        last_line = ""
+        for line in child.stdout:
+            message = _TERMINAL_ESCAPE.sub("", line).strip()
+            if not message or message == last_line:
+                continue
+            last_line = message
+            match = _PERCENT.search(message)
+            completed = int(match[1]) if match else None
+            progress(PullProgress(message, completed, 100 if match else None, "%"))
+        if child.wait():
+            raise ValueError(f"{name} failed: {last_line or child.returncode}")
+
+
+def _copy_url(url: str, path: Path, token: str | None = None,
+              progress: ProgressCallback | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with urlopen(_request(url, token), timeout=120) as response, path.open("wb") as stream:
-        shutil.copyfileobj(response, stream, length=1024 * 1024)
+        size = _int(response.headers.get("Content-Length")) or None
+        start = last = monotonic()
+        received = 0
+        if progress:
+            progress(PullProgress(path.name, received, size, "B"))
+        while chunk := response.read(256 * 1024):
+            stream.write(chunk)
+            received += len(chunk)
+            now = monotonic()
+            if progress and now - last >= 0.15:
+                progress(PullProgress(path.name, received, size, "B", now - start))
+                last = now
+        if size is not None and received != size:
+            raise OSError(f"Incomplete download for {path.name}: received {received} of {size} bytes")
+        if progress:
+            progress(PullProgress(path.name, received, size or received, "B", monotonic() - start))
 
 
-def _download_hf(kind: str, repo: str, target: Path, allow: list[str] | None, revision: str):
+def _hub_progress_class(progress: ProgressCallback):
+    from tqdm import tqdm
+
+    has_byte_progress = False
+
+    class HubProgress(tqdm):
+        """Feed the SDK's aggregate byte counter and legacy file counter into the TUI."""
+
+        def __init__(self, *args, **kwargs):
+            self._started = monotonic()
+            self._name = kwargs.pop("name", "")
+            kwargs.update(file=io.StringIO(), disable=False)
+            super().__init__(*args, **kwargs)
+
+        def display(self, msg=None, pos=None):
+            nonlocal has_byte_progress
+            description = self.desc.strip()
+            # Current Hub versions also emit separate transfer counters, which can
+            # lag reconstruction when weights are deduplicated or already cached.
+            if self._name.endswith(".transfer") or description.startswith("Downloading bytes"):
+                return
+            unit = "B" if self.unit == "B" else "files"
+            if unit == "B":
+                has_byte_progress |= bool(self.total)
+            elif has_byte_progress:
+                return
+            progress(PullProgress(description or "Fetching files", self.n, self.total or None,
+                                  unit, monotonic() - self._started))
+
+    HubProgress.set_lock(threading.RLock())
+    return HubProgress
+
+
+def _download_hf(kind: str, repo: str, target: Path, allow: list[str] | None, revision: str,
+                 progress: ProgressCallback | None, native_progress: bool) -> None:
     repo_type = "model" if kind == "models" else "dataset"
     repo_id = _safe_relative(repo).as_posix()
     repo = quote(repo_id, safe="/")
@@ -526,15 +615,12 @@ def _download_hf(kind: str, repo: str, target: Path, allow: list[str] | None, re
             name = entry["rfilename"]
             if not allow or any(fnmatch.fnmatchcase(name, pattern) for pattern in allow):
                 path = _safe_relative(name)
-                _copy_url(f"{HF}/{prefix}{repo}/resolve/{commit}/{quote(name)}", target / path, token)
+                _copy_url(f"{HF}/{prefix}{repo}/resolve/{commit}/{quote(name)}", target / path, token, progress)
     else:
-        if os.getenv("HF_HUB_DISABLE_PROGRESS_BARS") == "1":
-            from huggingface_hub.utils import disable_progress_bars
-
-            disable_progress_bars()
         try:
+            kwargs = {"tqdm_class": _hub_progress_class(progress)} if progress and not native_progress else {}
             snapshot_download(repo_id=repo_id, repo_type=repo_type, revision=revision,
-                              local_dir=target, allow_patterns=allow, token=token)
+                              local_dir=target, allow_patterns=allow, token=token, **kwargs)
         except Exception as error:
             raise ValueError(f"Hugging Face download failed for {repo_id}: {error}") from error
     if not any(file.is_file() and ".cache" not in file.relative_to(target).parts for file in target.rglob("*")):
@@ -543,7 +629,8 @@ def _download_hf(kind: str, repo: str, target: Path, allow: list[str] | None, re
 
 def pull(kind: str, item: SearchItem, name: str, *, category: str = "", notes: str = "",
          allow: list[str] | None = None, revision: str = "main",
-         config: Config | None = None) -> Path:
+         config: Config | None = None, progress: ProgressCallback | None = None,
+         native_progress: bool = False) -> Path:
     """Stage a download beside its destination, then index the completed item."""
     if item.source not in SOURCES[kind]:
         raise ValueError("Source does not support this item type")
@@ -570,17 +657,20 @@ def pull(kind: str, item: SearchItem, name: str, *, category: str = "", notes: s
             raw = stage / "raw" if kind == "datasets" else stage
             raw.mkdir(parents=True)
             ident = item.pull_ref or item.id.removeprefix(f"{item.source}:")
+            if progress:
+                progress(PullProgress(f"Fetching {item.id}", stage="preparing"))
             if item.source == "hf":
-                _download_hf(kind, ident, raw, allow, revision)
+                _download_hf(kind, ident, raw, allow, revision, progress, native_progress)
                 source_url = f"{HF}/{'datasets/' if kind == 'datasets' else ''}{quote(ident)}"
             elif item.source == "ollama":
                 if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./:-]*", ident):
                     raise ValueError("Invalid Ollama model name")
-                _command("ollama", "pull", ident)
+                _pull_command("ollama", "pull", ident, progress=progress, native_progress=native_progress)
                 (stage / ".datahub-ollama.json").write_text(json.dumps({"model": ident}), encoding="utf-8")
                 source_url = f"https://ollama.com/library/{quote(ident)}"
             elif item.source == "kaggle":
-                _command("kaggle", "datasets", "download", "-d", ident, "-p", str(raw), "--unzip")
+                _pull_command("kaggle", "datasets", "download", "-d", ident, "-p", str(raw), "--unzip",
+                              progress=progress, native_progress=native_progress)
                 source_url = f"https://www.kaggle.com/datasets/{quote(ident)}"
             else:
                 if not ident.isdigit():
@@ -592,7 +682,8 @@ def pull(kind: str, item: SearchItem, name: str, *, category: str = "", notes: s
                 url = urlsplit(source_url)
                 if url.scheme != "https" or url.hostname not in {"openml.org", "www.openml.org"}:
                     raise ValueError("Invalid OpenML download URL")
-                _copy_url(source_url, raw / (f"{name}" + (Path(url.path).suffix or ".arff")))
+                _copy_url(source_url, raw / (f"{name}" + (Path(url.path).suffix or ".arff")),
+                          progress=progress)
             metadata = json.dumps({"source_url": source_url, "notes": notes}, indent=2)
             if kind == "datasets":
                 (stage / "meta.json").write_text(metadata, encoding="utf-8")
@@ -600,6 +691,8 @@ def pull(kind: str, item: SearchItem, name: str, *, category: str = "", notes: s
             else:
                 (stage / ".datahub-model").write_text(metadata, encoding="utf-8")
             stage.rename(target)
+        if progress:
+            progress(PullProgress("Indexing local catalog", stage="indexing"))
         try:
             catalog.cmd_scan(argparse.Namespace(deps=False, quiet=True, config=config))
         except (OSError, sqlite3.Error) as error:

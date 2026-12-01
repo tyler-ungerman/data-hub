@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 import sqlite3
 import subprocess
 from collections import defaultdict
@@ -27,6 +26,7 @@ from textual.widgets import (
     Footer,
     Input,
     Label,
+    ProgressBar,
     Select,
     Static,
     TabbedContent,
@@ -36,6 +36,7 @@ from textual.widgets import (
 from . import catalog, providers
 from .config import Config, folder_name, resolve_config
 from .hardware import detect_hardware, parse_memory
+from .progress import PullProgress
 from .providers import SearchItem, SearchOptions
 from .scoring import QuantTier, build_quant_plan, fmt_params
 
@@ -142,6 +143,10 @@ class PullModal(ModalScreen[PullRequest | None]):
                 yield Button("Cancel [Esc]", id="btn-cancel")
                 yield Button("Download & Index", variant="error", id="btn-confirm")
 
+    def on_mount(self):
+        focus_id = "#modal-cat-select" if self.kind == "datasets" else "#modal-name"
+        self.query_one(focus_id).focus()
+
     def action_cancel(self):
         self.dismiss(None)
 
@@ -149,6 +154,7 @@ class PullModal(ModalScreen[PullRequest | None]):
     def cancel_button(self):
         self.action_cancel()
 
+    @on(Input.Submitted)
     @on(Button.Pressed, "#btn-confirm")
     def confirm(self):
         name = self.query_one("#modal-name", Input).value.strip()
@@ -252,6 +258,7 @@ class DataHubApp(App[None]):
         Binding("2", "switch_tab('tab-datasets')", "Datasets"),
         Binding("3", "switch_tab('tab-local')", "Local"),
         Binding("/", "focus_search", "Search"),
+        Binding("escape", "focus_results", "Results", show=False),
         Binding("m", "more", "More"),
         Binding("p", "pull_selected", "Pull"),
         Binding("c", "mark", "Mark"),
@@ -371,6 +378,9 @@ class DataHubApp(App[None]):
         width: 100%;
         margin-top: 1;
     }
+    #pull-progress { height: 2; background: #120000; padding: 0 2; }
+    #pull-progress-text { height: 1; }
+    #pull-progress-bar { height: 1; }
     #status-bar {
         height: 1;
         background: #120000;
@@ -460,10 +470,14 @@ class DataHubApp(App[None]):
                         with VerticalScroll(classes="inspector-body"):
                             yield Static("Select any local dataset or model.", id="l-inspector")
 
+        with Vertical(id="pull-progress"):
+            yield Static(id="pull-progress-text")
+            yield ProgressBar(total=None, show_eta=False, id="pull-progress-bar")
         yield Static("Ready.", id="status-bar")
         yield Footer()
 
     def on_mount(self):
+        self.query_one("#pull-progress").display = False
         model_table = self.query_one("#m-table", DataTable)
         model_table.add_column("Cmp", key="compare")
         model_table.add_columns("Score", "Model ID", "Params", "Quant", "RAM", "Speed", "Fit", "DLs", "Task")
@@ -495,6 +509,11 @@ class DataHubApp(App[None]):
         self.active = _TABS[event.pane.id]
         if self.active in self.browsers and self.browsers[self.active].options is None:
             self._start_search(self.active)
+
+    def action_focus_results(self):
+        if isinstance(self.screen, ModalScreen):
+            return
+        self._table(self.active).focus()
 
     def action_focus_search(self):
         self.query_one(f"#{self.active}-query", Input).focus()
@@ -616,6 +635,8 @@ class DataHubApp(App[None]):
         prefix = (event.input.id or "").partition("-")[0]
         if prefix in self.browsers:
             self._start_search(prefix, force=True)
+        if prefix == self.active:
+            self._table(prefix).focus()
 
     @on(Button.Pressed)
     def button_pressed(self, event: Button.Pressed):
@@ -709,14 +730,27 @@ class DataHubApp(App[None]):
     def _begin_pull(self, kind: str, item: SearchItem, request: PullRequest | None):
         if request is not None:
             self.pulling = True
-            self._status(f"Downloading {item.id}…")
+            self.query_one("#pull-progress").display = True
+            self._show_pull_progress(PullProgress(f"Preparing {item.id}…", stage="preparing"))
             self.run_worker(self._download(kind, item, request), group="download")
 
+    def _show_pull_progress(self, update: PullProgress):
+        if not self.pulling:
+            return
+        summary = " · ".join(part for part in (update.message, update.detail) if part)
+        self.query_one("#pull-progress-text", Static).update(Text(summary))
+        bar = self.query_one("#pull-progress-bar", ProgressBar)
+        bar.update(total=update.total, progress=update.completed or 0)
+
     async def _download(self, kind: str, item: SearchItem, request: PullRequest):
-        os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+        loop = asyncio.get_running_loop()
+
+        def report(update: PullProgress) -> None:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(self._show_pull_progress, update)
         try:
             path = await asyncio.to_thread(providers.pull, kind, item, request.name, category=request.category,
-                                           notes=request.notes, allow=request.allow, config=self.config)
+                                           notes=request.notes, allow=request.allow, config=self.config, progress=report)
         except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError, SystemExit) as error:
             self._status(f"Download failed · {error}")
         else:
@@ -724,6 +758,7 @@ class DataHubApp(App[None]):
             self._refresh_local()
         finally:
             self.pulling = False
+            self.query_one("#pull-progress").display = False
 
     def _refresh_local(self, action: str = ""):
         if action == "deps-btn" and self.config.projects_root is None:

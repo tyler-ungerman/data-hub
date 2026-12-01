@@ -5,15 +5,19 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 import sqlite3
 import subprocess
 import sys
 from dataclasses import asdict
+from time import monotonic
+
+from rich.console import Console
+from rich.progress import BarColumn, Progress, TaskProgressColumn, TextColumn
 
 from . import __version__, catalog, providers
 from .config import create_directories, resolve_config, save_config, shell_exports
 from .hardware import detect_hardware, parse_memory
+from .progress import PullProgress
 from .providers import SearchItem, SearchOptions
 from .scoring import fmt_params
 
@@ -105,10 +109,51 @@ def _pull(args: argparse.Namespace) -> None:
     prefix, sep, _ = args.id.partition(":")
     source = prefix if sep and prefix in providers.SOURCES[args.kind] else "hf"
     item = SearchItem(source, args.id)
-    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
-    path = providers.pull(args.kind, item, args.name or providers.default_folder(item),
-                          category=getattr(args, "category", ""), notes=args.notes,
-                          allow=args.allow, revision=args.revision, config=args.config)
+    console = Console(stderr=True)
+    bar = Progress(
+        TextColumn("{task.description}", markup=False),
+        BarColumn(),
+        TaskProgressColumn(),
+        TextColumn("{task.fields[detail]}", markup=False),
+        console=console,
+    )
+    task = None
+    label = ""
+    terminal = console.is_terminal
+    last_report = monotonic()
+    pending_summary = ""
+    printed_summary = ""
+
+    def display(update: PullProgress) -> None:
+        nonlocal task, label, last_report, pending_summary, printed_summary
+        if update.stage != "transfer":
+            bar.stop()
+            if pending_summary and pending_summary != printed_summary:
+                console.print(pending_summary, markup=False, highlight=False)
+            console.print(update.message, markup=False, highlight=False)
+        elif terminal:
+            if task is None or label != update.message:
+                if task is not None:
+                    bar.remove_task(task)
+                label = update.message
+                task = bar.add_task(label, total=update.total, detail=update.detail)
+                bar.start()
+            bar.update(task, completed=update.completed or 0, total=update.total, detail=update.detail)
+        else:
+            pending_summary = update.detail or update.message
+            now = monotonic()
+            if now - last_report >= 5 and pending_summary != printed_summary:
+                console.print(pending_summary, markup=False, highlight=False)
+                printed_summary = pending_summary
+                last_report = now
+
+    try:
+        path = providers.pull(args.kind, item, args.name or providers.default_folder(item),
+                              category=getattr(args, "category", ""), notes=args.notes,
+                              allow=args.allow, revision=args.revision, config=args.config,
+                              progress=display, native_progress=terminal)
+    finally:
+        bar.stop()
     print(f"Downloaded and indexed {path}")
 
 

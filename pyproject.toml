@@ -22,7 +22,12 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 requires-python = ">=3.11"
-dependencies = ["textual>=0.80.0", "huggingface_hub>=0.25.0"]
+dependencies = [
+    "textual>=0.80.0",
+    "huggingface_hub>=0.25.0",
+    "rich>=13.3.3",
+    "tqdm>=4.42.1",
+]
 
 [project.optional-dependencies]
 parquet = ["pyarrow>=15.0.0"]

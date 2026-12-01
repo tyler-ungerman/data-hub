@@ -60,3 +60,72 @@ def test_ollama_tui_fetches_next_page_and_surfaces_http_errors(tmp_path, monkeyp
             assert requests == ["1", "2", "3"]
 
     asyncio.run(exercise())
+
+
+def test_keyboard_search_selection_and_pull_progress(tmp_path, monkeypatch):
+    from pathlib import Path
+    from threading import Event
+
+    from textual.widgets import Input, ProgressBar
+
+    from datahub.progress import PullProgress
+    from datahub.tui import PullModal
+
+    dataset_ids = ("demo/one", "demo/two", "demo/three")
+    started, finish = Event(), Event()
+    requested = []
+
+    def search(kind, options, *args, **kwargs):
+        items = [providers.SearchItem("hf", ident) for ident in dataset_ids] if kind == "datasets" else []
+        return providers.SearchPage(items, None)
+
+    def pull(kind, item, name, *, progress, **kwargs):
+        requested.append((kind, item.id, name, kwargs["category"]))
+        progress(PullProgress("weights.safetensors", 1024, 4096, "B", 2))
+        started.set()
+        if not finish.wait(5):
+            raise OSError("Test did not finish transfer")
+        progress(PullProgress("Indexing local catalog", stage="indexing"))
+        return Path(tmp_path / name)
+
+    monkeypatch.setattr(providers, "search", search)
+    monkeypatch.setattr(providers, "pull", pull)
+
+    async def exercise():
+        app = DataHubApp(config=Config(tmp_path / "data"))
+        async with app.run_test(size=(120, 38)) as pilot:
+            try:
+                await pilot.press("2", "/", "q", "enter")
+                await app.workers.wait_for_complete()
+                table = app.query_one("#d-table", DataTable)
+                assert table.has_focus
+                await pilot.press("down", "down", "up", "enter")
+                await pilot.pause()
+                modal = app.screen
+                assert isinstance(modal, PullModal)
+                assert modal.item.id == dataset_ids[1]
+                category = modal.query_one(Select)
+                old_category = category.value
+                assert category.has_focus
+                await pilot.press("enter", "down", "enter")
+                await pilot.pause()
+                assert category.value != old_category
+                await pilot.press("tab")
+                assert isinstance(modal.focused, Input)
+                await pilot.press("enter")
+                assert await asyncio.to_thread(started.wait, 3)
+                await pilot.pause()
+                bar = app.query_one("#pull-progress-bar", ProgressBar)
+                assert bar.total == 4096 and bar.progress == 1024
+                text = str(app.query_one("#pull-progress-text", Static).render())
+                assert "512.0 B/s" in text and "ETA 0:06" in text
+                assert requested == [("datasets", "demo/two", "two", category.value)]
+                finish.set()
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                assert not app.query_one("#pull-progress").display
+                assert "Downloaded and indexed" in str(app.query_one("#status-bar", Static).render())
+            finally:
+                finish.set()
+
+    asyncio.run(exercise())

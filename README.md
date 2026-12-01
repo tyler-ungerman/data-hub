@@ -39,11 +39,19 @@ Use `--one-page` for a JSON page with a `next_cursor`, then pass it to `--cursor
 | --- | --- |
 | `1`, `2`, `3` | Switch between Models, Datasets, and Local Catalog |
 | `/` | Focus the active tab’s search or filter input |
+| ↑ / ↓ | Move between results or options in an open dropdown |
+| `Tab` / `Shift+Tab` | Move between controls |
+| `Enter` in a search field | Search and focus results |
+| `Esc` | Close a dialog or return focus to results |
 | `m` | Load another page |
 | `p` or Enter on a result | Open the pull dialog |
 | `c`, `v` | Mark a model and compare marked models |
 | `x` | Open the seven-tier quantization plan |
 | `q` | Quit |
+
+Press Enter on a result to open its pull dialog. Use the arrow keys in the category dropdown and Tab to edit the fields. Enter on a text field submits the pull.
+
+Both the CLI pull commands and the TUI show download and indexing status. Size, speed, and ETA appear when the provider exposes transfer totals. Downloads with unknown totals show activity until the provider reports completion.
 
 ## Configuration
 
