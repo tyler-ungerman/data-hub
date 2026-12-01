@@ -1,0 +1,609 @@
+"""Paginated registries and downloads with a shared result format."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import fnmatch
+import io
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sysconfig
+import tempfile
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError
+from urllib.parse import quote, urlencode, urljoin, urlsplit
+from urllib.request import Request, urlopen
+
+from . import catalog
+from .config import Config, folder_name, resolve_config
+from .hardware import GIB, HardwareProfile
+from .ollama_search import OllamaCard, parse_search_html
+from .scoring import FITS, ModelSpec, QuantTier, parse_parameters, score_model
+
+HF = "https://huggingface.co"
+OLLAMA_SEARCH = "https://ollama.com/search"
+OLLAMA_API = "https://ollamadb.dev/api/v1/models"
+OPENML = "https://www.openml.org/api/v1/json"
+SOURCES = {"models": ("hf", "ollama"), "datasets": ("hf", "openml", "kaggle")}
+SORTS = {"downloads": "Downloads", "likes": "Likes", "trendingScore": "Trending", "score": "Fit score", "newest": "Newest"}
+
+
+MODEL_USE_CASES: dict[str, dict[str, Any]] = {
+    "depth": {"pipeline_tag": "depth-estimation", "filters": [], "search": ""},
+    "image-text": {"pipeline_tag": "zero-shot-image-classification", "filters": [], "search": ""},
+    "clip": {"pipeline_tag": "zero-shot-image-classification", "filters": [], "search": "clip"},
+    "vision": {"pipeline_tag": "image-feature-extraction", "filters": [], "search": ""},
+    "detection": {"pipeline_tag": "object-detection", "filters": [], "search": ""},
+    "segmentation": {"pipeline_tag": "image-segmentation", "filters": [], "search": ""},
+    "vlm": {"pipeline_tag": "image-text-to-text", "filters": [], "search": ""},
+    "ocr": {"pipeline_tag": "image-text-to-text", "filters": [], "search": "ocr"},
+    "3d": {"pipeline_tag": "image-to-3d", "filters": [], "search": ""},
+    "embeddings": {"pipeline_tag": "feature-extraction", "filters": [], "search": "embed"},
+    "rerank": {"pipeline_tag": "text-ranking", "filters": [], "search": ""},
+    "llm": {"pipeline_tag": "text-generation", "filters": [], "search": ""},
+    "chat": {"pipeline_tag": "text-generation", "filters": [], "search": "instruct"},
+    "thinking": {"pipeline_tag": "text-generation", "filters": [], "search": "reasoning"},
+    "tools": {"pipeline_tag": "text-generation", "filters": [], "search": "tool"},
+    "code": {"pipeline_tag": "text-generation", "filters": [], "search": "coder"},
+    "ner": {"pipeline_tag": "token-classification", "filters": [], "search": "ner"},
+    "sentiment": {"pipeline_tag": "text-classification", "filters": [], "search": "sentiment"},
+    "asr": {"pipeline_tag": "automatic-speech-recognition", "filters": [], "search": ""},
+    "speech": {"pipeline_tag": "automatic-speech-recognition", "filters": [], "search": ""},
+    "audio": {"pipeline_tag": "audio-classification", "filters": [], "search": ""},
+    "music": {"pipeline_tag": "", "filters": [], "search": "music"},
+    "tabular": {"pipeline_tag": "tabular-classification", "filters": [], "search": ""},
+}
+
+# Dataset use-case aliases -> HF task_categories / modality filters
+DATASET_USE_CASES: dict[str, dict[str, Any]] = {
+    "depth": {"filters": [], "search": "depth"},
+    "vision": {"filters": ["modality:image"], "search": ""},
+    "detection": {"filters": ["task_categories:object-detection"], "search": ""},
+    "segmentation": {"filters": ["task_categories:image-segmentation"], "search": ""},
+    "geospatial": {"filters": [], "search": "geospatial"},
+    "finance": {"filters": [], "search": "finance"},
+    "tabular": {"filters": ["modality:tabular"], "search": ""},
+    "cybersecurity": {"filters": [], "search": "cybersecurity"},
+    "llm": {"filters": ["task_categories:text-generation"], "search": ""},
+    "code": {"filters": ["task_categories:text-generation"], "search": "code"},
+    "qa": {"filters": ["task_categories:question-answering"], "search": ""},
+    "ner": {"filters": ["task_categories:token-classification"], "search": ""},
+    "audio": {"filters": ["modality:audio"], "search": ""},
+    "music": {"filters": ["modality:audio"], "search": "music"},
+    "video": {"filters": ["modality:video"], "search": ""},
+    "3d": {"filters": ["modality:3d"], "search": ""},
+}
+
+DATASET_SIZE_MAP: dict[str, str] = {
+    "tiny": "size_categories:n<1K",
+    "small": "size_categories:1K<n<10K",
+    "medium": "size_categories:10K<n<100K",
+    "large": "size_categories:100K<n<1M",
+    "xlarge": "size_categories:1M<n<10M",
+    "huge": "size_categories:10M<n<100M",
+    "massive": "size_categories:100M<n<1B",
+}
+
+
+@dataclass(frozen=True)
+class SearchOptions:
+    query: str = ""
+    use_case: str = ""
+    source: str = "hf"
+    sort: str = "downloads"
+    max_gb: float | None = None
+    max_params: float | None = None  # Billions
+    fits: bool = False
+    ungated: bool = False
+    size: str = ""
+    format: str = ""
+    modality: str = ""
+    license: str = ""
+
+
+@dataclass(frozen=True)
+class SearchItem:
+    source: str
+    id: str
+    task: str = ""
+    disk_bytes: int | None = None
+    downloads: int = 0
+    likes: int = 0
+    gated: bool = False
+    rows_bucket: str = ""
+    name: str = ""
+    model: ModelSpec | None = None
+    fit: QuantTier | None = None
+    note: str = ""
+    size_tags: tuple[str, ...] = ()
+    pull_ref: str = ""
+
+
+@dataclass(frozen=True)
+class SearchPage:
+    items: list[SearchItem]
+    next_cursor: str | None
+    errors: tuple[str, ...] = ()
+
+
+def _hf_token() -> str | None:
+    token = os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN")
+    if token:
+        return token
+    try:
+        from huggingface_hub import get_token
+    except ImportError:
+        home = Path(os.getenv("HF_HOME", Path.home() / ".cache/huggingface"))
+        try:
+            return Path(os.getenv("HF_TOKEN_PATH", home / "token")).read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+    return get_token()
+
+
+def _request(url: str, token: str | None = None) -> Request:
+    request = Request(url, headers={"User-Agent": "datahub-cli/0.1"})
+    if token:
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
+    return request
+
+
+def _json(url: str, token: str | None = None) -> tuple[Any, str]:
+    with urlopen(_request(url, token), timeout=18) as response:
+        return json.load(response), ", ".join(response.headers.get_all("Link", ()))
+
+
+def _next_link(link: str, base: str) -> str | None:
+    for match in re.finditer(r"<([^>]+)>\s*((?:;\s*[^,;]+)*)", link):
+        if re.search(r';\s*rel\s*=\s*(?:"[^"]*\bnext\b[^"]*"|next\b)', match[2], re.IGNORECASE):
+            url = urljoin(base, match[1])
+            if urlsplit(url).netloc == urlsplit(base).netloc and urlsplit(url).scheme == "https":
+                return url
+    return None
+
+
+def _int(value: Any) -> int:
+    try:
+        return int(float(value))
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
+def safetensors_bytes(metadata: dict) -> int | None:
+    dtype_bytes = {
+        "F64": 8, "I64": 8, "U64": 8, "F32": 4, "I32": 4, "U32": 4,
+        "F16": 2, "BF16": 2, "I16": 2, "U16": 2, "I8": 1, "U8": 1,
+        "BOOL": 1, "I4": 0.5, "U4": 0.5,
+    }
+    counts = metadata.get("parameters") or {}
+    total = 0.0
+    for dtype, count in counts.items():
+        dtype = dtype.upper()
+        total += max(0, _int(count)) * (1 if dtype.startswith("F8_") else dtype_bytes.get(dtype, 2))
+    return int(total) or None
+
+
+def _model_item(source, ident, task, tags, disk, params, active, downloads, likes, gated,
+                options, hw, context, quant="") -> SearchItem | None:
+    if options.max_params is not None and (params is None or params > options.max_params * 1e9):
+        return None
+    spec = ModelSpec(ident, params, active, task, tuple(tags), disk, quant)
+    fit = score_model(spec, hw, context)
+    if options.fits and fit.verdict not in FITS:
+        return None
+    if options.max_gb is not None:
+        size = disk / GIB if disk is not None else fit.weights_gb
+        if size is None or size > options.max_gb:
+            return None
+    return SearchItem(source, ident, task, disk, downloads, likes, gated, model=spec, fit=fit)
+
+
+def _first_card_value(card, tags, key):
+    values = card.get(key) or [tag.split(":", 1)[1] for tag in tags if tag.startswith(f"{key}:")]
+    return values if isinstance(values, str) else (values[0] if values else "")
+
+
+def _hf_page(kind, options, hw, context, cursor, page_size):
+    models = kind == "models"
+    fields = ("safetensors", "tags", "pipeline_tag", "downloads", "likes", "gated") if models else (
+        "cardData", "tags", "downloads", "likes", "gated")
+    params = [("expand", field) for field in fields]
+    params.extend((("limit", str(page_size)), ("direction", "-1"),
+                   ("sort", {"score": "downloads", "newest": "createdAt"}.get(options.sort, options.sort))))
+    case = options.use_case.lower()
+    presets = MODEL_USE_CASES if models else DATASET_USE_CASES
+    preset = presets.get(case, {})
+    query = options.query or preset.get("search", "") or (case if not models and case not in presets else "")
+    if query:
+        params.append(("search", query))
+    filters = list(preset.get("filters", ()))
+    if models:
+        pipeline = preset.get("pipeline_tag", case)
+        if pipeline:
+            params.append(("pipeline_tag", pipeline))
+        if options.format:
+            filters.append(options.format)
+    else:
+        if options.size:
+            filters.append(DATASET_SIZE_MAP.get(options.size, f"size_categories:{options.size}"))
+        for key in ("modality", "license"):
+            if value := getattr(options, key):
+                filters.append(f"{key}:{value}")
+    params.extend(("filter", value) for value in filters)
+    endpoint = f"{HF}/api/{kind}"
+    url = cursor or f"{endpoint}?{urlencode(params)}"
+    if not isinstance(url, str) or urlsplit(url)[:3] != urlsplit(endpoint)[:3]:
+        raise ValueError("Invalid Hugging Face cursor")
+    rows, link = _json(url, _hf_token())
+    items = []
+    for row in rows:
+        ident, gated = row.get("id", ""), bool(row.get("gated"))
+        if not ident or options.ungated and gated:
+            continue
+        tags = row.get("tags") or []
+        downloads, likes = _int(row.get("downloads")), _int(row.get("likes"))
+        if models:
+            metadata = row.get("safetensors") or {}
+            total, active = parse_parameters(ident, metadata)
+            item = _model_item("hf", ident, row.get("pipeline_tag") or "", tags, safetensors_bytes(metadata),
+                               total, active, downloads, likes, gated, options, hw, context)
+            if item:
+                items.append(item)
+        else:
+            card = row.get("cardData") or {}
+            items.append(SearchItem("hf", ident, _first_card_value(card, tags, "task_categories"),
+                                    downloads=downloads, likes=likes, gated=gated,
+                                    rows_bucket=_first_card_value(card, tags, "size_categories")))
+    return items, _next_link(link, endpoint)
+
+
+def _ollama_item(card: OllamaCard, options: SearchOptions, hw: HardwareProfile,
+                 context: int) -> SearchItem | None:
+    ident = f"ollama:{card.slug}"
+    task = "feature-extraction" if "embedding" in card.capabilities else (
+        "image-text-to-text" if "vision" in card.capabilities else "text-generation")
+    variants = [(tag, *parse_parameters(tag)) for tag in card.sizes]
+    if not variants:
+        variants = [("", *parse_parameters(card.slug))]
+    variants.sort(key=lambda variant: variant[1] or 0, reverse=True)
+    candidates = []
+    for tag, total, active in variants:
+        result = _model_item("ollama", ident, task, card.capabilities, None, total, active,
+                             card.downloads, 0, False, replace(options, fits=False), hw, context,
+                             quant="FP16" if task == "feature-extraction" else "Q4_K_M")
+        if result is not None:
+            candidates.append(replace(
+                result, task=", ".join(card.capabilities) or task, note=card.note,
+                size_tags=tuple(card.sizes), pull_ref=f"{card.slug}:{tag}" if tag else card.slug,
+            ))
+    if options.fits:
+        candidates = [item for item in candidates if item.fit is not None and item.fit.verdict in FITS]
+    if not candidates:
+        return None
+    budget = hw.comfortable_gb or hw.vram_gb
+    return next((item for item in candidates if item.fit is not None and
+                 item.fit.total_gb is not None and item.fit.total_gb <= budget), candidates[-1])
+
+
+def _ollama_page(options: SearchOptions, hw: HardwareProfile, context: int,
+                 cursor: str | None, page_size: int) -> tuple[list[SearchItem], str | None, str | None]:
+    if cursor and cursor.startswith("db:"):
+        items, next_offset = _ollamadb_page(options, hw, context, cursor[3:], page_size)
+        return items, f"db:{next_offset}" if next_offset else None, None
+
+    page = int(cursor or 1)
+    if page < 1:
+        raise ValueError("Ollama page numbers start at 1")
+    case = options.use_case.lower()
+    capability = {"vision": "vision", "vlm": "vision", "embeddings": "embedding",
+                  "embedding": "embedding", "thinking": "thinking", "tools": "tools"}.get(case)
+    query = options.query or (case if case not in {"llm", "chat"} and not capability else "")
+    params = {"q": query, "o": "newest" if options.sort in {"newest", "trendingScore"} else "popular", "p": page}
+    if capability:
+        params["c"] = capability
+    if page > 1:
+        # The website's infinite-scroll endpoint currently uses the long page parameter.
+        params["page"] = page
+    request = _request(f"{OLLAMA_SEARCH}?{urlencode(params)}")
+    if page > 1:
+        request.add_header("HX-Request", "true")
+
+    try:
+        with urlopen(request, timeout=18) as response:
+            html = response.read().decode("utf-8", errors="replace")
+        cards, next_page = parse_search_html(html, allow_empty_fragment=page > 1)
+    except (OSError, ValueError) as error:
+        if page == 1 and os.getenv("OLLAMADB_API_KEY"):
+            try:
+                items, next_offset = _ollamadb_page(options, hw, context, None, page_size)
+            except (OSError, ValueError) as fallback_error:
+                raise ValueError(f"Ollama search failed: {error}; OllamaDB fallback failed: {fallback_error}") from fallback_error
+            return items, f"db:{next_offset}" if next_offset else None, f"Ollama search failed: {error}; using OllamaDB"
+        raise ValueError(f"Ollama search failed: {error}") from error
+
+    items = [item for card in cards if (item := _ollama_item(card, options, hw, context)) is not None]
+    return items, next_page, None
+
+
+def _ollamadb_page(options, hw, context, cursor, page_size):
+    token = os.getenv("OLLAMADB_API_KEY")
+    if not token:
+        raise ValueError("OllamaDB requires OLLAMADB_API_KEY")
+    offset = int(cursor or 0)
+    params = {"limit": page_size, "skip": offset, "sort_by": "pulls", "order": "desc"}
+    case = options.use_case.lower()
+    if options.query:
+        params["search"] = options.query
+    elif case not in {"", "llm", "chat", "vision", "vlm", "embeddings"}:
+        params["search"] = case
+    if case in {"vision", "vlm", "embeddings"}:
+        params["capability"] = "embedding" if case == "embeddings" else "vision"
+    if options.max_params is not None:
+        params["params_max"] = int(options.max_params * 1e9)
+    if options.max_gb is not None:
+        params["size_max"] = int(options.max_gb * GIB)
+    data, _ = _json(f"{OLLAMA_API}?{urlencode(params)}", token)
+    rows = data.get("data", data.get("models", []))
+    items = []
+    for row in rows:
+        ident = row.get("model_identifier") or row.get("model_name") or row.get("name")
+        family = row.get("family") or row.get("family_name")
+        tag = row.get("tag") or row.get("tag_name")
+        if tag and not ident and family:
+            ident = f"{family}:{tag}"
+        elif tag and ident and ":" not in ident and ident != tag:
+            ident = f"{ident}:{tag}"
+        if not ident:
+            continue
+        reported = _int(row.get("params") or row.get("parameters") or row.get("parameter_count"))
+        total, active = parse_parameters(ident, {"total": reported})
+        capabilities = row.get("capabilities") or row.get("capability") or ()
+        if isinstance(capabilities, str):
+            capabilities = capabilities.split(",")
+        task = "feature-extraction" if "embedding" in capabilities else (
+            "image-text-to-text" if "vision" in capabilities else "text-generation")
+        tags = ["mlx"] if row.get("is_mlx") else []
+        disk = _int(row.get("size_bytes") or row.get("size") or row.get("download_size_bytes")) or None
+        # Ollama tags describe a published artifact; use its actual size for fit when available.
+        quant = row.get("quantization") or ("Q4_K_M" if disk and total and disk / total < 0.7 else "")
+        item = _model_item("ollama", f"ollama:{ident}", task, tags, disk, total, active,
+                           _int(row.get("pulls")), 0, False, options, hw, context, quant)
+        if item:
+            items.append(item)
+    end = offset + len(rows)
+    more = end < _int(data.get("total_count")) if "total_count" in data else len(rows) >= page_size
+    return items, str(end) if rows and more else None
+
+
+def _openml_page(options, cursor, page_size):
+    offset = int(cursor or 0)
+    url = f"{OPENML}/data/list/status/active/limit/{page_size}/offset/{offset}"
+    if options.query:
+        url += f"/data_name/{quote(options.query.lower(), safe='')}"
+    size_ranges = {"tiny": (0, 999), "small": (1000, 9999), "medium": (10000, 99999),
+                   "large": (100000, 999999), "xlarge": (1000000, 9999999),
+                   "huge": (10000000, 99999999), "massive": (100000000, 999999999)}
+    if options.size in size_ranges:
+        low, high = size_ranges[options.size]
+        url += f"/number_instances/{low}..{high}"
+    try:
+        payload, _ = _json(url)
+    except HTTPError as error:
+        if error.code == 412:
+            return [], None
+        raise
+    rows = payload.get("data", {}).get("dataset", [])
+    items = []
+    term = options.use_case.lower()
+    for row in rows:
+        if term not in {"", "tabular"} and term not in row.get("name", "").lower():
+            continue
+        metrics = {entry["name"]: _int(entry["value"]) for entry in row.get("quality", [])}
+        count = metrics.get("NumberOfInstances")
+        columns = metrics.get("NumberOfFeatures")
+        items.append(SearchItem("openml", f"openml:{row['did']}",
+                                f"tabular ({columns} cols)" if columns else "tabular",
+                                rows_bucket=f"{count:,} rows" if count else "",
+                                name=row.get("name", "")))
+    return items, str(offset + len(rows)) if len(rows) >= page_size else None
+
+
+def _command(name: str, *arguments: str, timeout: int | None = None) -> str:
+    scripts = Path(sysconfig.get_path("scripts"))
+    candidate = scripts / (f"{name}.exe" if os.name == "nt" else name)
+    executable = str(candidate) if candidate.is_file() else shutil.which(name)
+    if not executable:
+        raise ValueError(f"{name} CLI is required")
+    result = subprocess.run([executable, *arguments], capture_output=True, text=True, timeout=timeout, check=False)
+    if result.returncode:
+        message = result.stderr.strip() or result.stdout.strip()
+        raise ValueError(f"{name} failed: {message or result.returncode}")
+    return result.stdout
+
+
+def _kaggle_page(options, cursor):
+    number = int(cursor or 1)
+    sort = "votes" if options.sort == "likes" else "hottest"
+    args = ["datasets", "list", "--csv", "-p", str(number), "--sort-by", sort]
+    if term := options.query or options.use_case:
+        args.extend(["-s", term])
+    if options.max_gb is not None:
+        args.extend(["--max-size", str(int(options.max_gb * GIB))])
+    rows = [row for row in csv.DictReader(io.StringIO(_command("kaggle", *args, timeout=25))) if row.get("ref")]
+    items = []
+    for row in rows:
+        disk = _int(row.get("totalBytes")) or None
+        if options.max_gb is not None and (disk is None or disk > options.max_gb * GIB):
+            continue
+        items.append(SearchItem("kaggle", f"kaggle:{row['ref']}", row.get("title") or "",
+                                disk, _int(row.get("downloadCount")), _int(row.get("voteCount"))))
+    return items, str(number + 1) if rows else None
+
+
+def search(kind: str, options: SearchOptions, hw: HardwareProfile | None = None,
+           max_context: int = 8192, *, cursor: str | None = None, page_size: int = 50) -> SearchPage:
+    """Fetch one page per selected provider. Keep the cursor opaque to callers."""
+    sources = SOURCES[kind] if options.source == "all" else (options.source,)
+    if any(source not in SOURCES[kind] for source in sources) or (kind == "models" and hw is None):
+        raise ValueError("Invalid source or missing hardware profile")
+    keyless_cursor = sources == ("ollama",)
+    if cursor and keyless_cursor:
+        current = {"ollama": cursor}
+    else:
+        current = json.loads(cursor) if cursor else dict.fromkeys(sources)
+    if not isinstance(current, dict) or any(key not in sources for key in current):
+        raise ValueError("Cursor does not match the selected providers")
+    next_pages = {}
+    items = []
+    errors = []
+    for source, token in current.items():
+        try:
+            if source == "hf":
+                rows, next_token = _hf_page(kind, options, hw, max_context, token, page_size)
+            elif source == "ollama":
+                rows, next_token, warning = _ollama_page(options, hw, max_context, token, page_size)
+                if warning:
+                    errors.append(warning)
+            elif source == "openml":
+                rows, next_token = _openml_page(options, token, page_size)
+            else:
+                rows, next_token = _kaggle_page(options, token)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            if len(sources) == 1:
+                raise
+            errors.append(f"{source}: {error}")
+            continue
+        items.extend(rows)
+        if next_token is not None and next_token != token:
+            next_pages[source] = next_token
+    if options.sort == "score":
+        items.sort(key=lambda item: item.fit.score if item.fit else 0, reverse=True)
+    elif len(sources) > 1 and options.sort in {"downloads", "likes"}:
+        items.sort(key=lambda item: getattr(item, options.sort), reverse=True)
+    cursor = next_pages.get("ollama") if keyless_cursor else (
+        json.dumps(next_pages) if next_pages else None)
+    return SearchPage(items, cursor, tuple(errors))
+
+
+def _safe_relative(value: str) -> Path:
+    path = Path(value)
+    if not path.parts or path.is_absolute() or "\\" in value or ".." in path.parts:
+        raise ValueError(f"Invalid path: {value!r}")
+    return path
+
+
+def default_folder(item: SearchItem) -> str:
+    name = item.name or item.id.rsplit("/", 1)[-1].removeprefix(f"{item.source}:")
+    return re.sub(r"[^a-z0-9.-]+", "-", name.lower()).strip(".-") or item.source
+
+
+def _copy_url(url: str, path: Path, token: str | None = None):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with urlopen(_request(url, token), timeout=120) as response, path.open("wb") as stream:
+        shutil.copyfileobj(response, stream, length=1024 * 1024)
+
+
+def _download_hf(kind: str, repo: str, target: Path, allow: list[str] | None, revision: str):
+    repo_type = "model" if kind == "models" else "dataset"
+    repo_id = _safe_relative(repo).as_posix()
+    repo = quote(repo_id, safe="/")
+    token = _hf_token()
+    try:
+        from huggingface_hub import snapshot_download
+    except ImportError:
+        ref = quote(revision, safe="")
+        info, _ = _json(f"{HF}/api/{kind}/{repo}/revision/{ref}", token)
+        commit = quote(info.get("sha") or revision, safe="")
+        prefix = "datasets/" if kind == "datasets" else ""
+        for entry in info.get("siblings", []):
+            name = entry["rfilename"]
+            if not allow or any(fnmatch.fnmatchcase(name, pattern) for pattern in allow):
+                path = _safe_relative(name)
+                _copy_url(f"{HF}/{prefix}{repo}/resolve/{commit}/{quote(name)}", target / path, token)
+    else:
+        if os.getenv("HF_HUB_DISABLE_PROGRESS_BARS") == "1":
+            from huggingface_hub.utils import disable_progress_bars
+
+            disable_progress_bars()
+        try:
+            snapshot_download(repo_id=repo_id, repo_type=repo_type, revision=revision,
+                              local_dir=target, allow_patterns=allow, token=token)
+        except Exception as error:
+            raise ValueError(f"Hugging Face download failed for {repo_id}: {error}") from error
+    if not any(file.is_file() and ".cache" not in file.relative_to(target).parts for file in target.rglob("*")):
+        raise ValueError("No repository files matched the download selection")
+
+
+def pull(kind: str, item: SearchItem, name: str, *, category: str = "", notes: str = "",
+         allow: list[str] | None = None, revision: str = "main",
+         config: Config | None = None) -> Path:
+    """Stage a download beside its destination, then index the completed item."""
+    if item.source not in SOURCES[kind]:
+        raise ValueError("Source does not support this item type")
+    name = folder_name(name)
+    category = folder_name(category) if kind == "datasets" else "weights"
+    config = config or resolve_config()
+    root = config.data_root.resolve()
+    parent = root / kind / category
+    if not parent.resolve().is_relative_to(root):
+        raise ValueError("Destination must be inside the data root")
+    parent.mkdir(parents=True, exist_ok=True)
+    target = parent / name
+    # Atomic lock acquisition prevents simultaneous pulls publishing to the same path.
+    lock = parent / f".{name}.datahub-lock"
+    try:
+        lock.mkdir()
+    except FileExistsError as error:
+        raise ValueError(f"Download already in progress or interrupted for {target}") from error
+    try:
+        if target.exists() or target.is_symlink():
+            raise ValueError(f"Destination already exists: {target}")
+        with tempfile.TemporaryDirectory(prefix=".datahub-", dir=parent) as temporary:
+            stage = Path(temporary) / name
+            raw = stage / "raw" if kind == "datasets" else stage
+            raw.mkdir(parents=True)
+            ident = item.pull_ref or item.id.removeprefix(f"{item.source}:")
+            if item.source == "hf":
+                _download_hf(kind, ident, raw, allow, revision)
+                source_url = f"{HF}/{'datasets/' if kind == 'datasets' else ''}{quote(ident)}"
+            elif item.source == "ollama":
+                if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./:-]*", ident):
+                    raise ValueError("Invalid Ollama model name")
+                _command("ollama", "pull", ident)
+                (stage / ".datahub-ollama.json").write_text(json.dumps({"model": ident}), encoding="utf-8")
+                source_url = f"https://ollama.com/library/{quote(ident)}"
+            elif item.source == "kaggle":
+                _command("kaggle", "datasets", "download", "-d", ident, "-p", str(raw), "--unzip")
+                source_url = f"https://www.kaggle.com/datasets/{quote(ident)}"
+            else:
+                if not ident.isdigit():
+                    raise ValueError("OpenML dataset ID must be numeric")
+                data, _ = _json(f"{OPENML}/data/{ident}")
+                source_url = (data.get("data_set_description") or {}).get("url")
+                if not isinstance(source_url, str):
+                    raise ValueError(f"OpenML dataset {ident} has no download URL")
+                url = urlsplit(source_url)
+                if url.scheme != "https" or url.hostname not in {"openml.org", "www.openml.org"}:
+                    raise ValueError("Invalid OpenML download URL")
+                _copy_url(source_url, raw / (f"{name}" + (Path(url.path).suffix or ".arff")))
+            metadata = json.dumps({"source_url": source_url, "notes": notes}, indent=2)
+            if kind == "datasets":
+                (stage / "meta.json").write_text(metadata, encoding="utf-8")
+                (parent / ".datahub-category").touch()
+            else:
+                (stage / ".datahub-model").write_text(metadata, encoding="utf-8")
+            stage.rename(target)
+        try:
+            catalog.cmd_scan(argparse.Namespace(deps=False, quiet=True, config=config))
+        except (OSError, sqlite3.Error) as error:
+            raise ValueError(f"Downloaded to {target}; catalog update failed: {error}. Run datahub scan to index it.") from error
+    finally:
+        lock.rmdir()
+    return target

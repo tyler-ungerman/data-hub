@@ -1,0 +1,206 @@
+"""Command-line entry points for search, downloads, and the local catalog."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sqlite3
+import subprocess
+import sys
+from dataclasses import asdict
+
+from . import __version__, catalog, providers
+from .config import create_directories, resolve_config, save_config, shell_exports
+from .hardware import detect_hardware, parse_memory
+from .providers import SearchItem, SearchOptions
+from .scoring import fmt_params
+
+
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return value
+
+
+def _positive_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("must be finite and greater than zero")
+    return value
+
+
+def _memory(text: str) -> float:
+    try:
+        return parse_memory(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
+def _hw(args: argparse.Namespace) -> None:
+    hw = detect_hardware(args.memory)
+    if args.json:
+        print(json.dumps(asdict(hw), indent=2))
+        return
+    print(f"{hw.chip} · {hw.cpu_cores} CPU cores · {hw.os_name} {hw.arch}")
+    print(f"RAM {hw.ram_gb:.1f} GiB · {hw.accelerator}"
+          f"{f' ({hw.gpu_name})' if hw.gpu_name else ''}")
+    print(f"Usable {hw.vram_gb:.1f} GiB · comfortable {hw.comfortable_gb:.1f} GiB"
+          f" · estimated bandwidth {hw.bandwidth_gb_s:g} GB/s")
+    print(hw.notes)
+
+
+def _search(args: argparse.Namespace) -> None:
+    models = args.kind == "models"
+    hw = detect_hardware(args.memory) if models else None
+    options = SearchOptions(**{key: getattr(args, key) for key in SearchOptions.__dataclass_fields__
+                               if hasattr(args, key)})
+    items = []
+    seen, errors, visited = set(), set(), set()
+    cursor = args.cursor
+    if not args.json:
+        if models:
+            print(f"{'MODEL':<48} {'PARAMS':>8} {'QUANT':<10} {'RAM GiB':>8} {'TOK/S':>8} {'SCORE':>5}  {'FIT':<10} {'PULLS':>10} TASK")
+        else:
+            print(f"{'DATASET':<58} {'DOWNLOADS':>10}  {'SCALE':<19} TASK")
+    while len(items) < args.limit and cursor not in visited:
+        visited.add(cursor)
+        page = providers.search(args.kind, options, hw, args.max_context, cursor=cursor,
+                                page_size=min(50, args.limit - len(items)))
+        for item in page.items:
+            key = (item.source, item.id)
+            if key not in seen:
+                items.append(item)
+                seen.add(key)
+        for error in page.errors:
+            if error not in errors:
+                print(error, file=sys.stderr)
+                errors.add(error)
+        cursor = page.next_cursor
+        if args.one_page or cursor is None:
+            break
+    if options.sort == "score":
+        items.sort(key=lambda item: item.fit.score, reverse=True)
+    if args.json:
+        payload = [asdict(item) for item in (items if args.one_page else items[:args.limit])]
+        print(json.dumps({"items": payload, "next_cursor": cursor} if args.one_page else payload, indent=2))
+    else:
+        for item in items[:args.limit]:
+            if models:
+                fit = item.fit
+                ram = f"{fit.total_gb:.2f}" if fit.total_gb is not None else "—"
+                speed = f"{fit.tok_s:.1f}" if fit.tok_s is not None else "—"
+                print(f"{item.id:<48} {fmt_params(item.model.params):>8} {fit.quant:<10} {ram:>8} "
+                      f"{speed:>8} {fit.score:>5}  {fit.verdict:<10} {item.downloads:>10,} {item.task}")
+            else:
+                name = f"{item.id} ({item.name})" if item.name else item.id
+                print(f"{name:<58} {item.downloads:>10,}  {item.rows_bucket or '—':<19} {item.task}")
+        if not items:
+            print("No results.")
+
+
+def _pull(args: argparse.Namespace) -> None:
+    prefix, sep, _ = args.id.partition(":")
+    source = prefix if sep and prefix in providers.SOURCES[args.kind] else "hf"
+    item = SearchItem(source, args.id)
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    path = providers.pull(args.kind, item, args.name or providers.default_folder(item),
+                          category=getattr(args, "category", ""), notes=args.notes,
+                          allow=args.allow, revision=args.revision, config=args.config)
+    print(f"Downloaded and indexed {path}")
+
+
+def _tui(args: argparse.Namespace) -> None:
+    from .tui import DataHubApp
+
+    DataHubApp(memory=args.memory, max_context=args.max_context, config=args.config).run()
+
+
+def _init(args: argparse.Namespace) -> None:
+    config = args.config
+    create_directories(config)
+    with catalog.database(config):
+        pass
+    print(f"Data root ready at {config.data_root}")
+    print(f"SQLite catalog at {config.db_path}")
+    if args.save_config:
+        print(f"Saved configuration to {save_config(config)}")
+    print("\nOptional shell settings")
+    print("\n".join(shell_exports(config)))
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Search model and dataset registries and manage your local catalog.")
+    parser.add_argument("--version", action="version", version=f"datahub {__version__}")
+    catalog.add_root_flags(parser)
+    parser.add_argument("--memory", type=_memory, help="Simulate usable memory, e.g. 24G or 512MiB")
+    parser.add_argument("--max-context", type=_positive_int, default=8192,
+                        help="Context tokens used for model estimates (default: 8192)")
+    parser.set_defaults(handler=_tui)
+    commands = parser.add_subparsers(dest="cmd")
+    tui = commands.add_parser("tui", help="Open the full-screen interface")
+    catalog.add_root_flags(tui)
+    tui.set_defaults(handler=_tui)
+    init = commands.add_parser("init", help="Create the data directory and SQLite catalog")
+    catalog.add_root_flags(init)
+    init.add_argument("--save-config", action="store_true", help="Save resolved roots to the user config file")
+    init.set_defaults(handler=_init)
+    hw = commands.add_parser("hw", help="Show detected hardware and memory budget")
+    hw.add_argument("--json", action="store_true")
+    hw.set_defaults(handler=_hw)
+
+    for kind, alias in (("models", "sm"), ("datasets", "sd")):
+        search = commands.add_parser(f"search-{kind}", aliases=[alias], help=f"Search remote {kind}")
+        search.set_defaults(handler=_search, kind=kind)
+        search.add_argument("query", nargs="?", default="")
+        presets = providers.MODEL_USE_CASES if kind == "models" else providers.DATASET_USE_CASES
+        search.add_argument("-u", "--use-case", default="", help=", ".join(presets))
+        search.add_argument("--source", choices=(*providers.SOURCES[kind], "all"), default="hf")
+        search.add_argument("--sort", choices=list(providers.SORTS) if kind == "models"
+                            else [key for key in providers.SORTS if key != "score"], default="downloads")
+        search.add_argument("--ungated", action="store_true")
+        search.add_argument("--max-gb", type=_positive_float, help="Maximum download size in GiB when known")
+        search.add_argument("-n", "--limit", type=_positive_int, default=15)
+        search.add_argument("--json", action="store_true")
+        search.add_argument("--one-page", action="store_true", help="Return one provider page and cursor as JSON")
+        search.add_argument("--cursor", help="Resume a provider page using a cursor from --one-page")
+        if kind == "models":
+            search.add_argument("--fits", action="store_true")
+            search.add_argument("--max-params", type=_positive_float, help="Maximum parameters in billions")
+            search.add_argument("--format", default="", help="Hugging Face format or library filter")
+        else:
+            search.add_argument("--size", default="", help=", ".join(providers.DATASET_SIZE_MAP))
+            search.add_argument("--modality", default="")
+            search.add_argument("--license", default="")
+
+    for kind, name, alias in (("models", "model", "pm"), ("datasets", "dataset", "pd")):
+        pull = commands.add_parser(f"pull-{name}", aliases=[alias], help=f"Download and index a {name}")
+        catalog.add_root_flags(pull)
+        pull.set_defaults(handler=_pull, kind=kind)
+        pull.add_argument("id", help="Hugging Face repo ID or a provider-prefixed result ID")
+        pull.add_argument("--name", help="Local folder name")
+        pull.add_argument("--notes", default="")
+        pull.add_argument("--allow", action="append", help="Hugging Face file glob (repeatable)")
+        pull.add_argument("--revision", default="main", help="Hugging Face revision")
+        if kind == "datasets":
+            pull.add_argument("-c", "--category", required=True)
+
+    catalog.add_subcommands(commands)
+    args = parser.parse_args(argv)
+    if getattr(args, "one_page", False):
+        args.json = True
+    try:
+        if args.handler not in (_hw, _search):
+            args.config = resolve_config(data_root=getattr(args, "data_root", None),
+                                         projects_root=getattr(args, "projects_root", None))
+        args.handler(args)
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
+        parser.exit(1, f"{parser.prog}: {error}\n")
+
+
+if __name__ == "__main__":
+    main()
