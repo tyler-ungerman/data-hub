@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import catalog
+from . import catalog, gguf
 from .config import Config
 
 DATA_FORMATS = {".csv", ".tsv", ".jsonl", ".ndjson", ".parquet", ".arff", ".arrow"}
@@ -71,6 +71,20 @@ def walk(root: Root, *, legacy: bool = False, known: set[Path] | None = None) ->
         rel = path.relative_to(root.path)
         if path.is_file():
             formats = DATA_FORMATS if root.kind == "dataset" else MODEL_FORMATS
+            if root.kind == "model" and path.suffix.lower() == ".gguf":
+                if gguf.is_projector(path.name):
+                    continue
+                if match := gguf.SHARD.fullmatch(path.name):
+                    if int(match["part"]) != 1:
+                        continue
+                    try:
+                        shard_set = gguf.local_gguf(path)
+                        files = (*shard_set.shards, *((shard_set.mmproj,) if shard_set.mmproj else ()))
+                        yield Entry(rel.as_posix() if rel.parts else path.name, path, root,
+                                    sum(file.stat().st_size for file in files), files)
+                    except (OSError, ValueError):
+                        yield Entry(rel.as_posix() if rel.parts else path.name, path, root)
+                    continue
             if path.suffix.lower() in formats or legacy and len(rel.parts) <= 2 or path in (known or ()):
                 yield Entry(rel.as_posix() if rel.parts else path.name, path, root)
             continue
@@ -150,13 +164,17 @@ def _hf(root: Root) -> Iterator[Entry]:
             revision = (repo / "refs/main").read_text(encoding="utf-8").strip()
         except OSError:
             revision = ""
-        snap = next((path for path in snapshots if path.name == revision), None)
-        if snap is None:
-            snap = max(snapshots, key=lambda path: path.stat().st_mtime)
-        files = _snapshot_files(snap, repo.resolve())
-        unique = {file.resolve() for file in files}
-        yield Entry(repo.name.removeprefix(prefix).replace("--", "/"), snap, root,
-                    sum(file.stat().st_size for file in unique), files)
+        try:
+            ordered = sorted(snapshots, key=lambda path: (path.name == revision, path.stat().st_mtime), reverse=True)
+            for snap in ordered:
+                files = _snapshot_files(snap, repo.resolve())
+                unique = {file.resolve() for file in files}
+                size = sum(file.stat().st_size for file in unique)
+                if size:
+                    yield Entry(repo.name.removeprefix(prefix).replace("--", "/"), snap, root, size, files)
+                    break
+        except (OSError, RuntimeError):
+            continue
 
 
 def _ollama(root: Root) -> Iterator[Entry]:

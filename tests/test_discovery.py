@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from contextlib import closing
 
 from datahub import catalog
 from datahub.cli import main
@@ -72,7 +73,7 @@ def test_cache_adapters_read_only(tmp_path, monkeypatch):
 
 def test_migrate_v02_database(tmp_path):
     config = Config(tmp_path)
-    with sqlite3.connect(config.db_path) as db:
+    with closing(sqlite3.connect(config.db_path)) as db, db:
         db.execute("""CREATE TABLE models (
                   id TEXT PRIMARY KEY, kind TEXT, name TEXT, rel_path TEXT, size_bytes INTEGER,
                   notes TEXT, schema_json TEXT, updated_at TEXT)""")

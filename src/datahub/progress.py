@@ -16,6 +16,7 @@ class PullProgress:
     unit: str = ""
     elapsed: float = 0
     stage: str = "transfer"
+    initial: float = 0
 
     @property
     def detail(self) -> str:
@@ -25,7 +26,7 @@ class PullProgress:
             transferred = fmt_size(int(self.completed))
             if self.total is not None:
                 transferred += f" / {fmt_size(int(self.total))}"
-            rate = self.completed / self.elapsed if self.elapsed > 0 else 0
+            rate = (self.completed - self.initial) / self.elapsed if self.elapsed > 0 else 0
             if rate:
                 transferred += f" · {fmt_size(int(rate))}/s"
                 if self.total is not None and self.completed < self.total:

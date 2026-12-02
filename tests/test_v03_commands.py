@@ -58,7 +58,7 @@ def test_model_dry_run(local, capsys, verb, binary):
     _, flags, _, model = local
     main([*flags, verb, "model", "--ctx-size", "1024", "--dry-run"])
     output = capsys.readouterr().out
-    assert output.startswith(binary) and model.name in output and "--ctx-size 1024" in output and "-ngl " in output
+    assert output.startswith(binary) and model.name in output and "-c 1024" in output and "-ngl " in output
 
 
 def test_verify_dedup_archive_restore(local, tmp_path, capsys, monkeypatch):

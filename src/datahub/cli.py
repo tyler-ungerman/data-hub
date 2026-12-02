@@ -105,12 +105,53 @@ def _search(args: argparse.Namespace) -> None:
                 print(f"{name:<58} {item.downloads:>10,}  {item.size_label:>11}  {item.rows_bucket or '-':<15} {item.task}")
         if not items:
             print("No results.")
+            if models and options.fits:
+                print("Search without --fits to include models with unknown hardware requirements.", file=sys.stderr)
 
 
 def _pull(args: argparse.Namespace) -> None:
     prefix, sep, _ = args.id.partition(":")
     source = prefix if sep and prefix in providers.SOURCES[args.kind] else "hf"
-    item = SearchItem(source, args.id)
+    ident = args.id.removeprefix("hf:") if source == "hf" else args.id
+    quant = getattr(args, "quant", None)
+    with_mmproj = getattr(args, "with_mmproj", True)
+    list_quants = getattr(args, "list_quants", False)
+    hw = None
+    if args.kind == "models" and source == "hf":
+        from . import gguf
+
+        ident, separator, suffix = ident.partition(":")
+        if separator and not suffix:
+            raise ValueError("Provide a quant after ':' or omit the colon")
+        if suffix and quant and suffix.casefold() != quant.casefold():
+            raise ValueError("The repo suffix and --quant specify different variants")
+        quant = quant or suffix or None
+        hw = detect_hardware(args.memory)
+        if list_quants:
+            plan = gguf.resolve_gguf_bundles(ident, hw, args.max_context, revision=args.revision, with_mmproj=with_mmproj)
+            if getattr(args, "json", False):
+                print(json.dumps(asdict(plan), indent=2))
+            else:
+                print(f"{'Quant':<13} {'Shards':>6} {'Disk Size':>10} {'Est RAM':>11} {'Est tok/s':>10}  {'Fit':<10}  Recommended")
+                for bundle in plan.bundles:
+                    size = catalog.fmt_size(bundle.size_bytes) if bundle.size_bytes is not None else "—"
+                    ram = f"{bundle.fit.total_gb:.2f} GiB" if bundle.fit.total_gb is not None else "—"
+                    speed = f"{bundle.fit.tok_s:g}" if bundle.fit.tok_s is not None else "—"
+                    print(f"{bundle.quant:<13} {len(bundle.shards):>6} {size:>10} {ram:>11} {speed:>10}  "
+                          f"{bundle.fit.verdict:<10}  {'yes' if bundle.recommended else '—'}")
+                for projector in plan.projectors:
+                    size = catalog.fmt_size(projector.size_bytes) if projector.size_bytes is not None else "unknown size"
+                    print(f"Projector  {projector.path} ({size})")
+                for warning in plan.warnings:
+                    print(warning, file=sys.stderr)
+                if not plan.bundles:
+                    print("No complete GGUF bundles found.")
+            return
+    elif list_quants:
+        raise ValueError("--list-quants requires a Hugging Face model")
+    if getattr(args, "json", False):
+        raise ValueError("--json requires --list-quants")
+    item = SearchItem(source, ident)
     console = Console(stderr=True)
     bar = Progress(
         TextColumn("{task.description}", markup=False),
@@ -150,10 +191,11 @@ def _pull(args: argparse.Namespace) -> None:
                 last_report = now
 
     try:
-        path = providers.pull(args.kind, item, args.name or providers.default_folder(item),
+        path = providers.pull(args.kind, item, args.name,
                               category=getattr(args, "category", ""), notes=args.notes,
                               allow=args.allow, revision=args.revision, config=args.config,
-                              progress=display, native_progress=terminal)
+                              progress=display, native_progress=terminal, hardware=hw, context=args.max_context,
+                              quant=quant, with_mmproj=with_mmproj)
     finally:
         bar.stop()
     print(f"Downloaded and indexed {path}")
@@ -189,11 +231,17 @@ def _feature_command(args: argparse.Namespace) -> None:
     if command in {"run", "serve"}:
         from . import runner
         launch = runner.prepare(config, args.id, detect_hardware(args.memory),
-                                args.context or args.max_context, serve=command == "serve", prompt=args.prompt)
+                                args.context or args.max_context, serve=command == "serve", prompt=args.prompt,
+                                host=getattr(args, "host", "127.0.0.1"), port=getattr(args, "port", 8080))
         if args.dry_run:
             print(launch.command())
         else:
             launch.start()
+        return
+    if command == "export-ollama":
+        from . import runner
+
+        runner.export_ollama(config, args.id, args.name, dry_run=args.dry_run)
         return
     if command in {"remotes", "push", "pull-remote"}:
         from . import remotes
@@ -255,7 +303,8 @@ def _add_features(commands) -> None:
     descriptions = {
         "peek": "Preview a local dataset",
         "query": "Run read-only SQL over a dataset", "run": "Launch a local model",
-        "serve": "Serve a local model", "verify": "Verify an item against its content manifest",
+        "serve": "Serve a local model", "export-ollama": "Import a local GGUF into Ollama",
+        "verify": "Verify an item against its content manifest",
         "dedup": "Report duplicate file contents", "archive": "Move an item into a verified compressed archive",
         "restore": "Restore an archived item", "remotes": "List configured remotes",
         "push": "Send an item to a remote", "pull-remote": "Fetch an item from a remote",
@@ -274,11 +323,16 @@ def _add_features(commands) -> None:
         if name == "query":
             sub.add_argument("sql")
             sub.add_argument("--limit", type=_positive_int, default=50)
-        if name in {"run", "serve", "push", "pull-remote"}:
+        if name in {"run", "serve", "export-ollama", "push", "pull-remote"}:
             sub.add_argument("--dry-run", action="store_true")
         if name in {"run", "serve"}:
-            sub.add_argument("--ctx-size", "--context", dest="context", type=_positive_int)
+            sub.add_argument("--ctx-size", "--context", "--max-context", dest="context", type=_positive_int)
             sub.add_argument("--prompt")
+        if name == "serve":
+            sub.add_argument("--host", default="127.0.0.1")
+            sub.add_argument("--port", type=_positive_int, default=8080)
+        if name == "export-ollama":
+            sub.add_argument("--name", help="Ollama model tag")
         if name == "verify":
             sub.add_argument("--update", action="store_true")
         if name in {"push", "pull-remote"}:
@@ -334,7 +388,8 @@ def main(argv: list[str] | None = None) -> None:
             search.add_argument("--license", default="")
 
     for kind, name, alias in (("models", "model", "pm"), ("datasets", "dataset", "pd")):
-        pull = commands.add_parser(f"pull-{name}", aliases=[alias], help=f"Download and index a {name}")
+        aliases = [alias, "pull"] if kind == "models" else [alias]
+        pull = commands.add_parser(f"pull-{name}", aliases=aliases, help=f"Download and index a {name}")
         catalog.add_root_flags(pull)
         pull.set_defaults(handler=_pull, kind=kind)
         pull.add_argument("id", help="Hugging Face repo ID or a provider-prefixed result ID")
@@ -344,6 +399,15 @@ def main(argv: list[str] | None = None) -> None:
         pull.add_argument("--revision", default="main", help="Hugging Face revision")
         if kind == "datasets":
             pull.add_argument("-c", "--category", required=True)
+        else:
+            pull.add_argument("--quant", help="Select a Hugging Face GGUF quant or its primary file")
+            pull.add_argument("--list-quants", action="store_true", help="List GGUF bundles without downloading")
+            pull.add_argument("--json", action="store_true", help="Output --list-quants as JSON")
+            projector = pull.add_mutually_exclusive_group()
+            projector.add_argument("--with-mmproj", action="store_true", default=True, help="Include the vision projector if available")
+            projector.add_argument("--no-mmproj", action="store_false", dest="with_mmproj", help="Skip the vision projector")
+            pull.add_argument("--max-context", type=_positive_int, default=argparse.SUPPRESS)
+            pull.add_argument("--memory", type=_memory, default=argparse.SUPPRESS)
 
     catalog.add_subcommands(commands)
     _add_features(commands)

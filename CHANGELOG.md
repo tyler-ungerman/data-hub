@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0
+
+- Resolve Hugging Face GGUF repositories into downloadable quantizations, including complete shard sets and optional vision projectors. Choose a quant in the TUI or use `dhub pull --list-quants` and `--quant`.
+- Parse local GGUF metadata for the catalog and MCP. Launch GGUF models through llama.cpp with native context limits and hardware-aware layer offload, or import local weights into Ollama.
+- Skip empty Hugging Face cache snapshots. Include models with unknown hardware requirements in the default TUI search, and accept Hugging Face model URLs in model search.
+
 ## 0.2.2
 
 - Install, inspect, and remove DataHub’s MCP server from nine coding clients with `dhub mcp`. The installer supports user and project settings, dry runs, config backups, and a portable `uvx` command.

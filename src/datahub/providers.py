@@ -16,7 +16,10 @@ import sysconfig
 import tempfile
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -24,12 +27,19 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen
 
-from . import catalog
+from . import catalog, gguf
 from .config import Config, folder_name, resolve_config
-from .hardware import GIB, HardwareProfile
+from .hardware import GIB, HardwareProfile, detect_hardware
 from .ollama_search import OllamaCard, parse_search_html
 from .progress import ProgressCallback, PullProgress
-from .scoring import FITS, ModelSpec, QuantTier, parse_parameters, score_model
+from .scoring import (
+    FITS,
+    ModelSpec,
+    QuantTier,
+    fixed_quant,
+    parse_parameters,
+    score_model,
+)
 
 HF = "https://huggingface.co"
 OLLAMA_SEARCH = "https://ollama.com/search"
@@ -208,6 +218,8 @@ def _model_item(source, ident, task, tags, disk, params, active, downloads, like
         return None
     spec = ModelSpec(ident, params, active, task, tuple(tags), disk, quant)
     fit = score_model(spec, hw, context)
+    if fit.verdict == "UNKNOWN" and not params and not (fixed_quant(ident) or fixed_quant(quant)):
+        fit = replace(fit, quant="—")
     if options.fits and fit.verdict not in FITS:
         return None
     if options.max_gb is not None:
@@ -358,6 +370,13 @@ def _hf_page(kind, options, hw, context, cursor, page_size):
     presets = MODEL_USE_CASES if models else DATASET_USE_CASES
     preset = presets.get(case, {})
     query = options.query or preset.get("search", "") or (case if not models and case not in presets else "")
+    if query.startswith(("https://", "http://")):
+        page = urlsplit(query)
+        parts = page.path.strip("/").split("/")
+        if not models and parts[0] == "datasets":
+            parts = parts[1:]
+        if page.hostname in {"huggingface.co", "www.huggingface.co"} and len(parts) >= 2:
+            query = "/".join(parts[:2])
     if query:
         params.append(("search", query))
     filters = list(preset.get("filters", ()))
@@ -649,6 +668,59 @@ def default_folder(item: SearchItem) -> str:
     return re.sub(r"[^a-z0-9.-]+", "-", name.lower()).strip(".-") or item.source
 
 
+def gguf_hint(item: SearchItem) -> bool:
+    return item.source == "hf" and ("-gguf" in item.id.casefold()
+                                    or item.model is not None and any(tag.casefold() == "gguf" for tag in item.model.tags))
+
+
+def gguf_folder(item: SearchItem, bundle: gguf.GGUFBundle) -> str:
+    slug = re.sub(r"-gguf$", "", default_folder(item))
+    return f"{slug}-{bundle.quant.lower()}"
+
+
+def hf_model_info(repo_id: str, revision: str) -> dict:
+    if not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)?", repo_id, re.ASCII) or any(
+        part in {".", ".."} for part in repo_id.split("/")
+    ):
+        raise ValueError(f"Invalid Hugging Face model ID: {repo_id!r}")
+    url = f"{HF}/api/models/{quote(repo_id, safe='/')}/revision/{quote(revision, safe='')}?blobs=true"
+    data, _ = _json(url, _hf_token())
+    return data
+
+
+def _gguf_selection(item: SearchItem, repo: str, revision: str, hardware: HardwareProfile,
+                    context: int, quant: str | None, with_mmproj: bool,
+                    allow: list[str] | None) -> tuple[gguf.GGUFRepo, gguf.GGUFBundle] | None:
+    info = hf_model_info(repo, revision)
+    names = [entry["rfilename"].lower() for entry in info.get("siblings", []) if entry.get("rfilename")]
+    requested_gguf = bool(quant or any(pattern.lower().endswith(".gguf") for pattern in allow or []))
+    has_gguf = any(name.endswith(".gguf") for name in names)
+    mixed = any(name.endswith((".safetensors", ".bin", ".onnx", ".pth", ".pt")) for name in names)
+    requested_gguf |= bool(has_gguf and allow and any(
+        name.endswith(".gguf") and any(fnmatch.fnmatchcase(name, pattern.lower()) for pattern in allow)
+        for name in names
+    ))
+    gguf_tag = any(tag.casefold() == "gguf" for tag in info.get("tags") or ())
+    if not (requested_gguf or gguf_hint(item) or has_gguf and (gguf_tag or not mixed)):
+        return None
+    result = gguf.resolve_gguf_bundles(repo, hardware, context, revision=revision, info=info, with_mmproj=with_mmproj)
+    if allow:
+        matched = [entry for entry in result.bundles
+                   if all(any(fnmatch.fnmatchcase(name, glob) for glob in allow) for name in entry.shards)]
+        if not matched:
+            raise ValueError("The file globs must match all shards of at least one GGUF quant. Use --list-quants.")
+        recommended = next((entry for entry in matched if entry.recommended), None)
+        if quant is None:
+            if len(matched) == 1 or recommended:
+                return result, recommended or matched[0]
+            raise ValueError("File globs match multiple GGUF variants. Choose one with --quant.")
+        bundle = result.select(quant)
+        if bundle not in matched:
+            raise ValueError("The file globs exclude part or all of the selected GGUF quant")
+        return result, bundle
+    return result, result.select(quant)
+
+
 _TERMINAL_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _PERCENT = re.compile(r"(?<![\d.])(\d{1,3})%")
 
@@ -751,12 +823,16 @@ def _download_hf(kind: str, repo: str, target: Path, allow: list[str] | None, re
         prefix = "datasets/" if kind == "datasets" else ""
         for entry in info.get("siblings", []):
             name = entry["rfilename"]
+            if kind == "models" and name.lower().endswith(".gguf"):
+                continue
             if not allow or any(fnmatch.fnmatchcase(name, pattern) for pattern in allow):
                 path = _safe_relative(name)
                 _copy_url(f"{HF}/{prefix}{repo}/resolve/{commit}/{quote(name)}", target / path, token, progress)
     else:
         try:
             kwargs = {"tqdm_class": _hub_progress_class(progress)} if progress and not native_progress else {}
+            if kind == "models":
+                kwargs["ignore_patterns"] = ["*.[gG][gG][uU][fF]"]
             snapshot_download(repo_id=repo_id, repo_type=repo_type, revision=revision,
                               local_dir=target, allow_patterns=allow, token=token, **kwargs)
         except Exception as error:
@@ -765,14 +841,103 @@ def _download_hf(kind: str, repo: str, target: Path, allow: list[str] | None, re
         raise ValueError("No repository files matched the download selection")
 
 
-def pull(kind: str, item: SearchItem, name: str, *, category: str = "", notes: str = "",
+def _resume_hf_file(url: str, path: Path, token: str | None,
+                    progress: ProgressCallback | None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_file():
+        return
+    partial = path.with_name(path.name + ".part")
+    offset = partial.stat().st_size if partial.exists() else 0
+    request = _request(url, token)
+    if offset:
+        request.add_header("Range", f"bytes={offset}-")
+    try:
+        response = urlopen(request, timeout=120)
+    except HTTPError as error:
+        if error.code == 416 and error.headers.get("Content-Range") == f"bytes */{offset}" and offset:
+            partial.replace(path)
+            return
+        raise
+    with response:
+        if response.status == 206:
+            match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
+            if not match or int(match[1]) != offset or int(match[2]) != int(match[3]) - 1:
+                raise OSError(f"Invalid resume response for {path.name}")
+            total = int(match[3])
+        else:
+            offset, total = 0, _int(response.headers.get("Content-Length")) or None
+        start = last = monotonic()
+        completed = offset
+        if progress:
+            progress(PullProgress(path.name, completed, total, "B"))
+        with partial.open("ab" if offset else "wb") as stream:
+            while chunk := response.read(256 * 1024):
+                stream.write(chunk)
+                completed += len(chunk)
+                now = monotonic()
+                if progress and now - last >= 0.15:
+                    progress(PullProgress(path.name, completed, total, "B", now - start, initial=offset))
+                    last = now
+        if total is not None and completed != total:
+            raise OSError(f"Incomplete download for {path.name}: received {completed} of {total} bytes")
+        partial.replace(path)
+        if progress:
+            progress(PullProgress(path.name, completed, total or completed, "B", monotonic() - start, initial=offset))
+
+
+def _download_gguf(repo: gguf.GGUFRepo, bundle: gguf.GGUFBundle, stage: Path, with_mmproj: bool,
+                   progress: ProgressCallback | None, native_progress: bool) -> None:
+    projector = bundle.mmproj if with_mmproj else None
+    files = (*bundle.shards, *((projector.path,) if projector else ()))
+    token = _hf_token()
+    try:
+        from huggingface_hub import hf_hub_download
+    except ImportError:
+        for name in files:
+            url = f"{HF}/{quote(repo.repo_id)}/resolve/{quote(repo.revision, safe='')}/{quote(name)}"
+            _resume_hf_file(url, stage / gguf.relative_file(name), token, progress)
+    else:
+        kwargs = {"tqdm_class": _hub_progress_class(progress)} if progress and not native_progress else {}
+        for name in files:
+            try:
+                hf_hub_download(repo_id=repo.repo_id, filename=name, revision=repo.revision, local_dir=stage,
+                                token=token, **kwargs)
+            except Exception as error:
+                raise ValueError(f"Hugging Face download failed for {repo.repo_id}/{name}: {error}") from error
+    sizes = [(stage / gguf.relative_file(name)).stat().st_size for name in bundle.shards]
+    if not all(sizes) or bundle.size_bytes is not None and sum(sizes) != bundle.size_bytes:
+        raise ValueError("Downloaded GGUF shard sizes do not match the repository")
+    if projector:
+        projector_bytes = (stage / gguf.relative_file(projector.path)).stat().st_size
+        if not projector_bytes or projector.size_bytes is not None and projector_bytes != projector.size_bytes:
+            raise ValueError("Downloaded GGUF projector size does not match the repository")
+    cache = stage / ".cache"
+    if cache.is_dir():
+        shutil.rmtree(cache)
+    (stage / gguf.MANIFEST).write_text(json.dumps({
+        "format": "gguf", "repo_id": repo.repo_id, "revision": repo.revision, "quant": bundle.quant,
+        "primary_file": bundle.primary_file, "shards": bundle.shards, "mmproj_file": projector.path if projector else None,
+        "created_at": datetime.now(UTC).isoformat(timespec="seconds"),
+    }, indent=2) + "\n", encoding="utf-8")
+
+
+def pull(kind: str, item: SearchItem, name: str | None, *, category: str = "", notes: str = "",
          allow: list[str] | None = None, revision: str = "main",
          config: Config | None = None, progress: ProgressCallback | None = None,
-         native_progress: bool = False) -> Path:
+         native_progress: bool = False, hardware: HardwareProfile | None = None, context: int = 8192,
+         quant: str | None = None, with_mmproj: bool = True,
+         selection: tuple[gguf.GGUFRepo, gguf.GGUFBundle] | None = None) -> Path:
     """Stage a download beside its destination, then index the completed item."""
     if item.source not in SOURCES[kind]:
         raise ValueError("Source does not support this item type")
-    name = folder_name(name)
+    ident = item.pull_ref or item.id.removeprefix(f"{item.source}:")
+    if kind == "models" and item.source == "hf":
+        if selection is None:
+            selection = _gguf_selection(item, ident, revision, hardware or detect_hardware(),
+                                        context, quant, with_mmproj, allow)
+    elif quant is not None or selection is not None:
+        raise ValueError("GGUF quant selection requires a Hugging Face model")
+    name = folder_name(name or (gguf_folder(item, selection[1]) if selection else default_folder(item)))
     category = folder_name(category) if kind == "datasets" else "weights"
     config = config or resolve_config()
     root = config.data_root.resolve()
@@ -790,15 +955,31 @@ def pull(kind: str, item: SearchItem, name: str, *, category: str = "", notes: s
     try:
         if target.exists() or target.is_symlink():
             raise ValueError(f"Destination already exists: {target}")
-        with tempfile.TemporaryDirectory(prefix=".datahub-", dir=parent) as temporary:
+        if selection:
+            gguf_repo, bundle = selection
+            fingerprint = sha256(repr((gguf_repo.repo_id, gguf_repo.revision, bundle.shards,
+                                       with_mmproj, bundle.mmproj)).encode()).hexdigest()[:16]
+            location = nullcontext(parent / f".{name}-{fingerprint}.datahub-download")
+        else:
+            location = tempfile.TemporaryDirectory(prefix=".datahub-", dir=parent)
+        integrity = None
+        with location as temporary:
             stage = Path(temporary) / name
             raw = stage / "raw" if kind == "datasets" else stage
-            raw.mkdir(parents=True)
-            ident = item.pull_ref or item.id.removeprefix(f"{item.source}:")
+            raw.mkdir(parents=True, exist_ok=bool(selection))
             if progress:
                 progress(PullProgress(f"Fetching {item.id}", stage="preparing"))
             if item.source == "hf":
-                _download_hf(kind, ident, raw, allow, revision, progress, native_progress)
+                if selection:
+                    if progress:
+                        speed = f", ~{bundle.fit.tok_s:g} tok/s" if bundle.fit.tok_s is not None else ""
+                        reason = "Auto-selected" if quant is None and bundle.recommended else "Selected"
+                        size = catalog.fmt_size(bundle.size_bytes) if bundle.size_bytes is not None else "unknown size"
+                        progress(PullProgress(f"{reason} {bundle.quant} ({size}, {bundle.fit.verdict}{speed})",
+                                              stage="preparing"))
+                    _download_gguf(gguf_repo, bundle, raw, with_mmproj, progress, native_progress)
+                else:
+                    _download_hf(kind, ident, raw, allow, revision, progress, native_progress)
                 source_url = f"{HF}/{'datasets/' if kind == 'datasets' else ''}{quote(ident)}"
             elif item.source == "ollama":
                 if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./:-]*", ident):
@@ -828,12 +1009,23 @@ def pull(kind: str, item: SearchItem, name: str, *, category: str = "", notes: s
                 (parent / ".datahub-category").touch()
             else:
                 (stage / ".datahub-model").write_text(metadata, encoding="utf-8")
+            if selection:
+                from .archive import _manifest
+
+                if progress:
+                    progress(PullProgress("Recording SHA-256 integrity baseline", stage="indexing"))
+                integrity = _manifest(stage)
             stage.rename(target)
+            if selection:
+                Path(temporary).rmdir()
         if progress:
             progress(PullProgress("Indexing local catalog", stage="indexing"))
         try:
-            catalog.cmd_scan(argparse.Namespace(deps=False, quiet=True, config=config))
-        except (OSError, sqlite3.Error) as error:
+            if integrity is None:
+                catalog.cmd_scan(argparse.Namespace(deps=False, quiet=True, config=config))
+            else:
+                catalog.index_pulled_model(config, target, integrity)
+        except (OSError, sqlite3.Error, ValueError) as error:
             raise ValueError(f"Downloaded to {target}; catalog update failed: {error}. Run datahub scan to index it.") from error
     finally:
         lock.rmdir()

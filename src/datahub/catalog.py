@@ -483,6 +483,31 @@ def _safetensors_schema(files: list[Path]) -> dict[str, Any]:
     }
 
 
+def _gguf_schema(path: Path, files: list[Path] | None = None) -> dict[str, Any]:
+    from . import gguf
+
+    try:
+        bundle = gguf.local_gguf(path, files)
+    except (OSError, ValueError) as error:
+        return {"format": "gguf", "gguf_error": str(error)}
+    if not bundle:
+        return {}
+    root = path if path.is_dir() else path.parent
+    info = {"format": "gguf", "primary_file": bundle.primary.relative_to(root).as_posix(),
+            "shards": [file.relative_to(root).as_posix() for file in bundle.shards],
+            "mmproj": bundle.mmproj.relative_to(root).as_posix() if bundle.mmproj else None}
+    if bundle.repo_id:
+        info["repo_id"] = bundle.repo_id
+    try:
+        info.update(gguf.read_gguf_metadata(bundle.primary))
+        info["tensors"] = info["tensor_count"]
+    except (OSError, ValueError) as error:
+        info["gguf_error"] = str(error)
+    if bundle.quant and bundle.quant != "UNKNOWN":
+        info["quant"] = bundle.quant
+    return info
+
+
 def inspect_model_schema(path: Path, files: list[Path] | None = None) -> dict[str, Any]:
     info: dict[str, Any] = {}
     if path.is_file():
@@ -491,15 +516,7 @@ def inspect_model_schema(path: Path, files: list[Path] | None = None) -> dict[st
         if ext == ".safetensors":
             info.update(_safetensors_schema([path]))
         elif ext == ".gguf":
-            try:
-                with path.open("rb") as f:
-                    magic, version, tensor_count, kv_count = struct.unpack("<4sIQQ", f.read(24))
-                    if magic == b"GGUF":
-                        info["gguf_version"] = version
-                        info["tensors"] = tensor_count
-                        info["metadata_kv"] = kv_count
-            except (OSError, struct.error):
-                pass
+            info.update(_gguf_schema(path))
         elif ext == ".onnx":
             try:
                 import onnxruntime as ort  # type: ignore
@@ -512,6 +529,11 @@ def inspect_model_schema(path: Path, files: list[Path] | None = None) -> dict[st
     elif path.is_dir():
         files = collect_files(path)[2] if files is None else files
         shards = [file for file in files if file.suffix.lower() == ".safetensors"]
+        has_gguf = (path / "gguf_manifest.json").is_file() or (
+            not shards and any(file.suffix.lower() == ".gguf" for file in files)
+        )
+        if has_gguf and (schema := _gguf_schema(path, files)):
+            return schema
         cfg_path = path / "config.json"
         if cfg_path.is_file():
             info["format"] = "hf_bundle"
@@ -556,10 +578,19 @@ def is_single_dataset_dir(entry: Path, children: list[Path]) -> bool:
 
 
 def is_single_model_dir(entry: Path, children: list[Path]) -> bool:
+    from .gguf import MANIFEST, SHARD, is_projector
+
     if entry.suffix.lower() in MODEL_BUNDLE_SUFFIXES or (entry / ".datahub-model").is_file():
         return True
     child_names = {c.name for c in children}
     if "blobs" in child_names and "manifests" in child_names:
+        return True
+    if MANIFEST in child_names:
+        return True
+    gguf_names = [name for name in child_names if name.lower().endswith(".gguf")]
+    weights = {match["base"] if (match := SHARD.fullmatch(name)) else name
+               for name in gguf_names if not is_projector(name)}
+    if len(weights) == 1 and any(SHARD.fullmatch(name) or is_projector(name) for name in gguf_names):
         return True
     return bool(child_names & MODEL_BUNDLE_MARKERS) or any(
         re.search(r"-\d+-of-\d+\.safetensors$", child.name, re.IGNORECASE) for child in children
@@ -752,6 +783,22 @@ def _remove_item(conn, table, ident):
     conn.execute("DELETE FROM usages WHERE item_type=? AND item_id=?", (table[:-1], ident))
 
 
+def index_pulled_model(config: Config, path: Path, manifest: dict) -> None:
+    """Index a completed GGUF pull and its verification baseline in one transaction."""
+    from .discover import Entry, Root
+
+    root = Root(config.data_root / "models", "models", "managed", "model")
+    ident = path.relative_to(root.path.resolve()).as_posix()
+    path = root.path / ident
+    with database(config) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        previous = conn.execute("SELECT abs_path, status FROM models WHERE id=?", (ident,)).fetchone()
+        if previous and (previous["abs_path"] != path.as_posix() or previous["status"] == "archived"):
+            raise ValueError(f"Catalog ID already in use: {ident}")
+        _index_entry(conn, config, Entry(ident, path, root))
+        conn.execute("UPDATE models SET manifest=? WHERE id=?", (json.dumps(manifest), ident))
+
+
 def _sync_roots(conn, config, roots):
     from .discover import discover, root_online, walk
 
@@ -791,7 +838,7 @@ def _sync_roots(conn, config, roots):
         for row in indexed:
             if row["id"] in seen or row["status"] == "archived":
                 continue
-            if item_path(config, row).exists():
+            if item_path(config, row).exists() and not (root.adapter == "hf_cache" and not row["size_bytes"]):
                 conn.execute(f"UPDATE {table} SET status='offline' WHERE id=?", (row["id"],))
             else:
                 _remove_item(conn, table, row["id"])

@@ -34,9 +34,9 @@ from textual.widgets import (
     TabPane,
 )
 
-from . import catalog, preview, providers, runner
+from . import catalog, gguf, preview, providers, runner
 from .config import Config, folder_name, resolve_config
-from .hardware import detect_hardware, parse_memory
+from .hardware import HardwareProfile, detect_hardware, parse_memory
 from .progress import PullProgress
 from .providers import SearchItem, SearchOptions
 from .scoring import QuantTier, build_quant_plan, fmt_params
@@ -93,6 +93,8 @@ class PullRequest:
     category: str
     notes: str
     allow: list[str] | None
+    selection: tuple[gguf.GGUFRepo, gguf.GGUFBundle] | None = None
+    with_mmproj: bool = True
 
 
 class PullModal(ModalScreen[PullRequest | None]):
@@ -109,11 +111,18 @@ class PullModal(ModalScreen[PullRequest | None]):
     #modal-error { color: #ff7777; height: auto; }
     """
 
-    def __init__(self, kind: str, item: SearchItem, config: Config):
+    def __init__(self, kind: str, item: SearchItem, config: Config,
+                 hardware: HardwareProfile | None = None, max_context: int = 8192):
         super().__init__()
         self.kind = kind
         self.config = config
         self.item = item
+        self.hardware = hardware
+        self.max_context = max_context
+        self.gguf = kind == "models" and providers.gguf_hint(item)
+        self.repo: gguf.GGUFRepo | None = None
+        self.suggested_name = providers.default_folder(item)
+        self.custom_name = False
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="modal-box"):
@@ -132,21 +141,82 @@ class PullModal(ModalScreen[PullRequest | None]):
                 yield Select([(category, category) for category in categories], value=default,
                              allow_blank=False, id="modal-cat-select")
                 yield Input(placeholder="Or enter a custom category", id="modal-cat-custom")
+            if self.gguf:
+                yield Label("Quantization")
+                yield Select([], prompt="Loading GGUF variants…", disabled=True, id="modal-quant")
+                projector = Checkbox("Include vision projector", value=True, id="modal-mmproj")
+                projector.display = False
+                yield projector
             yield Label("Local folder name")
-            yield Input(value=providers.default_folder(self.item), id="modal-name")
+            yield Input(value=self.suggested_name, id="modal-name")
             yield Label("Catalog notes")
             yield Input(id="modal-notes")
-            if self.item.source == "hf":
+            if self.item.source == "hf" and not self.gguf:
                 yield Label("Allow file globs, separated by commas")
                 yield Input(placeholder="Example: *.safetensors, *.json", id="modal-allow")
             yield Static("", id="modal-error")
             with Horizontal(id="modal-actions"):
                 yield Button("Cancel [Esc]", id="btn-cancel")
-                yield Button("Download & Index", variant="error", id="btn-confirm")
+                yield Button("Download & Index", variant="error", id="btn-confirm", disabled=self.gguf)
 
     def on_mount(self):
         focus_id = "#modal-cat-select" if self.kind == "datasets" else "#modal-name"
         self.query_one(focus_id).focus()
+        if self.gguf:
+            self.run_worker(self._load_quants(), group="gguf-quants")
+
+    async def _load_quants(self) -> None:
+        try:
+            repo = await asyncio.to_thread(gguf.resolve_gguf_bundles, self.item.id.removeprefix("hf:"),
+                                           self.hardware or detect_hardware(), self.max_context)
+        except (OSError, ValueError) as error:
+            self.query_one("#modal-error", Static).update(Text(str(error)))
+            return
+        self.repo = repo
+        chooser = self.query_one("#modal-quant", Select)
+        error = self.query_one("#modal-error", Static)
+        if not repo.bundles:
+            error.update(Text("\n".join(("No complete GGUF bundles found.", *repo.warnings))))
+            return
+        options = []
+        recommended = None
+        for bundle in repo.bundles:
+            size = catalog.fmt_size(bundle.size_bytes) if bundle.size_bytes is not None else "Unknown size"
+            shards = f" ({len(bundle.shards)} shards)" if len(bundle.shards) > 1 else ""
+            speed = f" (~{bundle.fit.tok_s:g} t/s)" if bundle.fit.tok_s is not None else ""
+            suffix = " [Recommended]" if bundle.recommended else ""
+            label = f"{bundle.quant} — {size}{shards} — {bundle.fit.verdict}{speed}{suffix}"
+            if sum(entry.quant == bundle.quant for entry in repo.bundles) > 1:
+                label += f" · {bundle.primary_file}"
+            options.append((Text(label), bundle.primary_file))
+            if bundle.recommended:
+                recommended = bundle.primary_file
+        chooser.set_options(options)
+        chooser.prompt = "Choose quantization"
+        chooser.disabled = False
+        if recommended:
+            chooser.value = recommended
+        hint = () if recommended else ("No quant fits comfortably. You can choose a variant manually.",)
+        error.update(Text("\n".join((*hint, *repo.warnings))))
+        if self.query_one("#modal-name", Input).value == self.suggested_name:
+            chooser.focus()
+
+    @on(Select.Changed, "#modal-quant")
+    def select_quant(self, event: Select.Changed) -> None:
+        if self.repo is None or event.value is Select.BLANK:
+            return
+        bundle = self.repo.select(str(event.value))
+        name = self.query_one("#modal-name", Input)
+        self.custom_name |= name.value != self.suggested_name
+        self.suggested_name = providers.gguf_folder(self.item, bundle)
+        if not self.custom_name:
+            name.value = self.suggested_name
+        projector = self.query_one("#modal-mmproj", Checkbox)
+        projector.display = bundle.mmproj is not None
+        if bundle.mmproj:
+            size = f", {catalog.fmt_size(bundle.mmproj.size_bytes)}" if bundle.mmproj.size_bytes is not None else ""
+            projector.label = Text(f"Include vision projector ({bundle.mmproj.path.rsplit('/', 1)[-1]}{size})")
+        self.query_one("#btn-confirm", Button).disabled = False
 
     def action_cancel(self):
         self.dismiss(None)
@@ -158,6 +228,8 @@ class PullModal(ModalScreen[PullRequest | None]):
     @on(Input.Submitted)
     @on(Button.Pressed, "#btn-confirm")
     def confirm(self):
+        if self.query_one("#btn-confirm", Button).disabled:
+            return
         name = self.query_one("#modal-name", Input).value.strip()
         notes = self.query_one("#modal-notes", Input).value.strip()
         category = ""
@@ -165,7 +237,15 @@ class PullModal(ModalScreen[PullRequest | None]):
             category = (self.query_one("#modal-cat-custom", Input).value.strip()
                         or str(self.query_one("#modal-cat-select", Select).value))
         allow = None
-        if self.item.source == "hf":
+        selection = None
+        with_mmproj = True
+        if self.gguf:
+            chosen = self.query_one("#modal-quant", Select).value
+            if self.repo is None or chosen is Select.BLANK:
+                return
+            selection = (self.repo, self.repo.select(str(chosen)))
+            with_mmproj = self.query_one("#modal-mmproj", Checkbox).value
+        elif self.item.source == "hf":
             patterns = self.query_one("#modal-allow", Input).value.split(",")
             allow = [part.strip() for part in patterns if part.strip()] or None
         try:
@@ -175,7 +255,7 @@ class PullModal(ModalScreen[PullRequest | None]):
         except ValueError as error:
             self.query_one("#modal-error", Static).update(Text(str(error)))
             return
-        self.dismiss(PullRequest(name, category, notes, allow))
+        self.dismiss(PullRequest(name, category, notes, allow, selection, with_mmproj))
 
 
 class ResultsModal(ModalScreen[None]):
@@ -255,6 +335,14 @@ class PlanModal(ResultsModal):
         with catalog.database(self.config) as conn:
             rows = conn.execute("SELECT id, schema_json FROM models WHERE status='online'").fetchall()
         candidates = [self.item.id, f"weights/{providers.default_folder(self.item)}"]
+        if providers.gguf_hint(self.item):
+            quant = self.rows[self.query_one("#result-table", DataTable).cursor_row][0]
+            local = [(row["id"], json.loads(row["schema_json"] or "{}")) for row in rows]
+            local = [(ident, info) for ident, info in local if info.get("repo_id") == self.item.id]
+            candidates.extend(ident for ident, info in local
+                              if info.get("quant") == quant or quant == "FP16/BF16" and info.get("quant") in {"F16", "BF16"})
+            if len(local) == 1:
+                candidates.append(local[0][0])
         if self.item.pull_ref:
             candidates.extend(row["id"] for row in rows
                               if json.loads(row["schema_json"] or "{}").get("ollama_model") == self.item.pull_ref)
@@ -575,12 +663,12 @@ class DataHubApp(App[None]):
                 src_opts = [("Hugging Face", "hf"), ("Ollama", "ollama"), ("All Sources", "all")]
                 with Horizontal(classes="filter-bar"):
                     yield Input(placeholder="Search models (name, arch, keyword)...", id="m-query", classes="q-input")
-                    yield Select(uc_opts, value="depth", allow_blank=False, id="m-usecase")
+                    yield Select(uc_opts, value="", allow_blank=False, id="m-usecase")
                     yield Select(src_opts, value="hf", allow_blank=False, id="m-source")
                 with Horizontal(classes="filter-bar secondary"):
                     yield Select([(label, key) for key, label in list(providers.SORTS.items())], value="downloads", allow_blank=False, id="m-sort")
                     yield Input(placeholder="Max GB", id="m-maxgb", classes="gb-input")
-                    yield Checkbox("Fits", value=True, id="m-fits")
+                    yield Checkbox("Fits", id="m-fits", tooltip="Show only models with a confirmed hardware fit.")
                     yield Checkbox("Ungated", value=True, id="m-ungated")
                     yield Button("Search", variant="error", id="m-search-btn")
                     yield Button("More [m]", id="m-more-btn", disabled=True)
@@ -811,6 +899,8 @@ class DataHubApp(App[None]):
             self._status(f"{len(state.items)} {_BROWSER[prefix]} loaded" + detail)
         if not state.items:
             message = "No matches on this page. Press m for more." if state.cursor else "No matching results."
+            if prefix == "m" and options.fits:
+                message += " Turn off Fits to include models with unknown hardware requirements."
             self.query_one(f"#{prefix}-inspector", Static).update(Text(message + detail))
 
     @on(DatasetTable.Scrolled)
@@ -934,6 +1024,8 @@ class DataHubApp(App[None]):
             lines += ["Available sizes  " + ", ".join(item.size_tags)]
         if item.pull_ref:
             lines += [f"Selected tag  {item.pull_ref}"]
+        if prefix == "m" and providers.gguf_hint(item):
+            lines += ["", "Press p to choose a GGUF quantization."]
         if item.fit:
             tier = item.fit
             lines += ["", f"Parameters  {fmt_params(item.model.params)}",
@@ -986,7 +1078,8 @@ class DataHubApp(App[None]):
             return
         if item := self._selected(self.active):
             kind = _BROWSER[self.active]
-            self.push_screen(PullModal(kind, item, self.config), partial(self._begin_pull, kind, item))
+            self.push_screen(PullModal(kind, item, self.config, self.hw, self.max_context),
+                             partial(self._begin_pull, kind, item))
 
     def _begin_pull(self, kind: str, item: SearchItem, request: PullRequest | None):
         if request is not None:
@@ -1011,7 +1104,9 @@ class DataHubApp(App[None]):
                 loop.call_soon_threadsafe(self._show_pull_progress, update)
         try:
             path = await asyncio.to_thread(providers.pull, kind, item, request.name, category=request.category,
-                                           notes=request.notes, allow=request.allow, config=self.config, progress=report)
+                                           notes=request.notes, allow=request.allow, config=self.config, progress=report,
+                                           hardware=self.hw, context=self.max_context,
+                                           selection=request.selection, with_mmproj=request.with_mmproj)
         except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError, SystemExit) as error:
             self._status(f"Download failed · {error}")
         else:

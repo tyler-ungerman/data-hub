@@ -35,6 +35,8 @@ Ollama search uses the public model catalog without credentials. The selected si
 
 Use `--one-page` for a JSON page with a `next_cursor`, then pass it to `--cursor` with the same filters. `--sort newest` orders Ollama results by recency.
 
+Search Hugging Face by keyword, exact repo ID, or repo URL. For example, `dhub sm openpilot --source hf` can find ONNX repositories that don't report enough metadata to estimate runtime memory. Leave the TUI's **Fits** filter off when looking for those models.
+
 | Key | Action |
 | --- | --- |
 | ← / → or `1`, `2`, `3` | Switch between Models, Datasets, and Local Catalog |
@@ -134,7 +136,26 @@ dhub run models/example.gguf --dry-run
 dhub serve models/example.gguf --ctx-size 4096 --dry-run
 ```
 
-Preview statistics describe the sampled rows. With DuckDB installed, a local dataset’s preview also accepts a read-only SQL query. `data` refers to the primary file. Other supported files are available by normalized filename stem with numeric suffixes if names collide. Model launch uses a local Ollama, llama.cpp, or MLX-LM executable. For GGUF, the generated context size and GPU offload are estimates.
+Preview statistics describe the sampled rows. With DuckDB installed, a local dataset’s preview also accepts a read-only SQL query. `data` refers to the primary file. Other supported files are available by normalized filename stem with numeric suffixes if names collide. Model launch uses a local Ollama, llama.cpp, or MLX-LM executable.
+
+### Pull and run GGUF models
+
+```sh
+dhub pull bartowski/Qwen2.5-Coder-7B-Instruct-GGUF --list-quants
+dhub pull bartowski/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M
+dhub info weights/qwen2.5-coder-7b-instruct-q4_k_m --json
+dhub run weights/qwen2.5-coder-7b-instruct-q4_k_m --dry-run
+dhub serve weights/qwen2.5-coder-7b-instruct-q4_k_m --port 8080
+dhub export-ollama weights/qwen2.5-coder-7b-instruct-q4_k_m --name qwen-coder:q4 --dry-run
+```
+
+`pull`, `pull-model`, and `pm` all accept a `:QUANT` suffix or `--quant`. Without a quant, DataHub selects the highest estimated quality within the comfortable memory budget. If no variant fits, it asks you to choose explicitly. Use `--list-quants --json` for exact byte sizes, scoring details, complete shard lists, and detected vision projectors. For a simulation, add `--memory 16G --max-context 4096`.
+
+In the TUI, press **p** on a Hugging Face GGUF result to pick a quant. DataHub pulls only that quant and any required shards, includes the preferred vision projector when available, and saves a bundle manifest and SHA-256 verification baseline. Use `--no-mmproj` or clear the projector checkbox for a text-only pull. Managed files live under `models/weights/`.
+
+`run` and `serve` accept a catalog ID or a local GGUF path. They attach the projector, clamp context to the GGUF's native limit, and estimate GPU offload for llama.cpp. Serving binds to `127.0.0.1:8080` by default. Install [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/docs/install.md) for your platform and use `--dry-run` to preview the launch command.
+
+`export-ollama` imports the local weights without fetching them again from Hugging Face. Ollama manages its own blob storage. The generated Modelfile documents any linked projector. Use llama.cpp when you need that projector.
 
 ### Verify, archive, and transfer
 

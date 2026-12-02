@@ -97,7 +97,7 @@ def fixed_quant(repo_id: str) -> str | None:
 
 
 def _tier(spec: ModelSpec, hw: HardwareProfile, max_context: int, quant: tuple,
-          *, fixed: bool = False) -> QuantTier:
+          *, fixed: bool = False, extra_bytes: int = 0, kv_bytes: int | None = None) -> QuantTier:
     label, bytes_per_param, quality = quant
     if not spec.params and not (fixed and spec.disk_bytes):
         return QuantTier(label, None, None, None, quality, "UNKNOWN",
@@ -108,7 +108,9 @@ def _tier(spec: ModelSpec, hw: HardwareProfile, max_context: int, quant: tuple,
     active = spec.active_params or spec.params
     scale = ((active or 1e9) / 7e9) ** 0.5
     kv_per_token_gb = 0 if encoder else 128 * 1024 / GIB * max(0.1, scale)
-    overhead = max(0.12, weights * (0.30 if encoder else 0.12))
+    if not encoder and kv_bytes:
+        kv_per_token_gb = kv_bytes / GIB
+    overhead = max(0.12, weights * (0.30 if encoder else 0.12)) + extra_bytes / GIB
     total = weights + overhead + max_context * kv_per_token_gb
     comfortable = hw.comfortable_gb or hw.vram_gb
     active_fraction = active / spec.params if active and spec.params else 1
@@ -120,9 +122,9 @@ def _tier(spec: ModelSpec, hw: HardwareProfile, max_context: int, quant: tuple,
     apple_only |= bool(re.search(r"(?:^|[/_-])(?:mlx|coreml)(?:$|[/_-])", spec.id, re.IGNORECASE))
     if apple_only and hw.accelerator != "apple_silicon":
         verdict = "MAC-ONLY"
-    elif not hw.vram_gb:
+    elif not (hw.vram_gb or comfortable):
         verdict = "UNKNOWN"
-    elif total > hw.vram_gb:
+    elif total > (hw.vram_gb or comfortable):
         verdict = "TOO-BIG"
     elif hw.accelerator == "cpu":
         verdict = "OK(CPU)" if total <= comfortable and (encoder or speed >= 8) else "SLOW(CPU)"
@@ -145,6 +147,18 @@ def _tier(spec: ModelSpec, hw: HardwareProfile, max_context: int, quant: tuple,
         score = min(score, 35) if verdict == "TOO-BIG" else 0
     return QuantTier(label, round(weights, 3), round(total, 3),
                      round(speed, 1) if speed is not None else None, quality, verdict, dimensions, score)
+
+
+def score_exact_weights(spec: ModelSpec, hw: HardwareProfile, max_context: int, *,
+                        quality: int, extra_bytes: int = 0, kv_bytes: int | None = None) -> QuantTier:
+    """Score a concrete artifact using measured weights and optional KV geometry."""
+    if max_context <= 0:
+        raise ValueError("max_context must be greater than zero")
+    quant = spec.quantization or "UNKNOWN"
+    if not spec.disk_bytes:
+        return QuantTier(quant, None, None, None, quality, "UNKNOWN",
+                         {"fit": 0, "speed": 0, "quality": quality, "context": 0}, 0)
+    return _tier(spec, hw, max_context, (quant, 0, quality), fixed=True, extra_bytes=extra_bytes, kv_bytes=kv_bytes)
 
 
 def build_quant_plan(spec: ModelSpec, hw: HardwareProfile, max_context: int = 8192) -> list[QuantTier]:
