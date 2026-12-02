@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0
+## 0.2.1
 
 - Resolve Hugging Face dataset sizes and format exact row counts and scale ranges. Enrich visible rows asynchronously in the terminal UI.
 - Scan multiple roots recursively, discover local cache stores in place, register external paths, and retain offline items with their cached schemas.
