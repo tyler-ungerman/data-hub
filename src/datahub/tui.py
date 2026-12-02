@@ -17,6 +17,7 @@ from textual import on
 from textual.app import App, ComposeResult, SuspendNotSupported
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.message import Message
 from textual.screen import ModalScreen
 from textual.timer import Timer
 from textual.widgets import (
@@ -236,8 +237,6 @@ class PlanModal(ResultsModal):
         ]
 
 
-    BINDINGS: ClassVar = [Binding("enter", "launch", "Launch", priority=True)]
-
     def compose(self) -> ComposeResult:
         with Vertical(id="result-box"):
             yield Static(Text(self.heading), id="result-title")
@@ -247,6 +246,10 @@ class PlanModal(ResultsModal):
                 yield Button("Copy Command", id="plan-copy")
                 yield Button("Close [Esc]", id="close-results")
             yield Static(id="plan-status")
+
+    def on_mount(self):
+        super().on_mount()
+        self.query_one("#result-table", DataTable).focus()
 
     def _plan(self) -> runner.Launch:
         with catalog.database(self.config) as conn:
@@ -262,6 +265,7 @@ class PlanModal(ResultsModal):
                 continue
         raise ValueError("Pull or register this model before launching it")
 
+    @on(DataTable.RowSelected, "#result-table")
     @on(Button.Pressed, "#plan-launch")
     def action_launch(self):
         try:
@@ -390,6 +394,16 @@ class BrowserState:
 
 _BROWSER = {"m": "models", "d": "datasets"}
 _TABS = {"tab-models": "m", "tab-datasets": "d", "tab-local": "l"}
+
+
+class DatasetTable(DataTable):
+    class Scrolled(Message):
+        """The visible dataset rows may have changed."""
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        if self.is_mounted and int(old_value) != int(new_value):
+            self.post_message(self.Scrolled())
 
 
 class DataHubApp(App[None]):
@@ -591,7 +605,7 @@ class DataHubApp(App[None]):
                     yield Button("Search", variant="error", id="d-search-btn")
                     yield Button("More [m]", id="d-more-btn", disabled=True)
                 with Horizontal(classes="split-body"):
-                    yield DataTable(cursor_type="row", id="d-table")
+                    yield DatasetTable(cursor_type="row", id="d-table")
                     with Vertical(classes="inspector"):
                         yield Static("Dataset Inspector", classes="inspector-title")
                         with VerticalScroll(classes="inspector-body"):
@@ -764,6 +778,11 @@ class DataHubApp(App[None]):
         if not state.items:
             message = "No matches on this page. Press m for more." if state.cursor else "No matching results."
             self.query_one(f"#{prefix}-inspector", Static).update(Text(message + detail))
+
+    @on(DatasetTable.Scrolled)
+    def dataset_scrolled(self):
+        if self.active == "d":
+            self._enrich_visible_datasets()
 
     def _enrich_visible_datasets(self, highlighted: str | None = None):
         state = self.browsers["d"]
