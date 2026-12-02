@@ -7,6 +7,7 @@ from textual.widgets import Checkbox, DataTable, Input, Select, Static
 
 from datahub import catalog, mcp_install, providers
 from datahub.config import Config, config_path, resolve_config
+from datahub.hardware import HardwareProfile
 from datahub.themes import PALETTES
 from datahub.tui import DataHubApp, HelpModal
 
@@ -26,6 +27,9 @@ def home(tmp_path, monkeypatch):
                 "LMSTUDIO_MODELS", "LLAMA_CACHE", "KAGGLEHUB_CACHE"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(providers, "search", lambda *args, **kwargs: providers.SearchPage([], None))
+    # Windows PowerShell can create its own AppData files during a hardware probe.
+    hardware = HardwareProfile("Test", "arm64", "Apple M4 Pro", 12, 24, "apple_silicon", "Apple", 20, 17, 273)
+    monkeypatch.setattr("datahub.tui.detect_hardware", lambda memory: hardware)
     return folder
 
 

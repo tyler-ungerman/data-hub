@@ -874,6 +874,7 @@ class DataHubApp(App[None]):
         self.formats = dict.fromkeys(("m", "d"), "")
         self.agent_states: list[mcp_install.Result] | None = None
         self._catalog_temp: tempfile.TemporaryDirectory | None = None
+        self._catalog_read: asyncio.Task | None = None
         self._catalog_generation = 0
         self._catalog_config = self.config
 
@@ -980,11 +981,14 @@ class DataHubApp(App[None]):
         self._refresh_local()
         self._start_search("m")
 
-    def on_unmount(self) -> None:
+    async def on_unmount(self) -> None:
         for state in self.browsers.values():
             if state.timer is not None:
                 state.timer.stop()
         if self._catalog_temp is not None:
+            if self._catalog_read is not None:
+                # The worker may finish its SQLite read after the screen closes.
+                await asyncio.gather(self._catalog_read, return_exceptions=True)
             self._catalog_temp.cleanup()
 
     def on_resize(self, event: events.Resize) -> None:
@@ -1245,6 +1249,8 @@ class DataHubApp(App[None]):
         detail = f" · {'; '.join(sorted(state.errors))}" if state.errors else ""
         if self.active == prefix:
             self._status(f"{len(state.items)} {_BROWSER[prefix]} loaded" + detail)
+            if item := self._selected(prefix):
+                self._inspect_remote(prefix, item)
         if not state.items:
             message = "No matching results."
             if state.cursor:
@@ -1666,8 +1672,9 @@ class DataHubApp(App[None]):
             }
 
     async def _load_local(self, action: str, config: Config, generation: int, discover_on_open: bool):
+        self._catalog_read = asyncio.create_task(asyncio.to_thread(self._read_local, action, config, discover_on_open))
         try:
-            rows = await asyncio.to_thread(self._read_local, action, config, discover_on_open)
+            rows = await asyncio.shield(self._catalog_read)
         except (OSError, ValueError, sqlite3.Error, SystemExit) as error:
             self._status(str(error))
         else:

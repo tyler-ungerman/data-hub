@@ -48,9 +48,7 @@ def test_ollama_tui_fetches_next_page_and_surfaces_http_errors(tmp_path, monkeyp
     async def exercise():
         app = DataHubApp(config=Config(tmp_path / "data"))
         async with app.run_test(size=(120, 35)) as pilot:
-            app.query_one("#m-source", Select).value = "ollama"
-            app.query_one("#m-fits").value = False
-            await pilot.pause(0.55)
+            await pilot.click("#m-chip-ollama")
             await app.workers.wait_for_complete()
             table = app.query_one("#m-table", DataTable)
             assert table.row_count == 60
