@@ -180,10 +180,6 @@ def _init(args: argparse.Namespace) -> None:
 
 def _feature_command(args: argparse.Namespace) -> None:
     config, command = args.config, args.cmd
-    if command == "mcp":
-        from . import mcp_server
-        mcp_server.serve(config)
-        return
     if command in {"peek", "query"}:
         from . import preview
         result = (preview.peek(config, args.id, relative=args.file, limit=args.rows) if command == "peek"
@@ -236,9 +232,28 @@ def _feature_command(args: argparse.Namespace) -> None:
                 print(f"{catalog.fmt_size(group['reclaimable_bytes'])}  " + " | ".join(group["paths"]))
 
 
+def _mcp(args: argparse.Namespace) -> None:
+    if args.mcp_command in (None, "serve"):
+        from . import mcp_server
+
+        config = resolve_config(data_root=getattr(args, "data_root", None),
+                                projects_root=getattr(args, "projects_root", None))
+        mcp_server.serve(config)
+    else:
+        from . import mcp_install
+
+        mcp_install.configure(args)
+
+
 def _add_features(commands) -> None:
+    from . import mcp_install
+
+    mcp = commands.add_parser("mcp", help="Run or configure the read-only MCP server")
+    mcp.set_defaults(handler=_mcp)
+    catalog.add_root_flags(mcp)
+    mcp_install.add_commands(mcp)
     descriptions = {
-        "mcp": "Run the read-only MCP server", "peek": "Preview a local dataset",
+        "peek": "Preview a local dataset",
         "query": "Run read-only SQL over a dataset", "run": "Launch a local model",
         "serve": "Serve a local model", "verify": "Verify an item against its content manifest",
         "dedup": "Report duplicate file contents", "archive": "Move an item into a verified compressed archive",
@@ -249,7 +264,7 @@ def _add_features(commands) -> None:
         sub = commands.add_parser(name, help=description)
         sub.set_defaults(handler=_feature_command)
         catalog.add_root_flags(sub)
-        if name not in {"mcp", "remotes", "dedup"}:
+        if name not in {"remotes", "dedup"}:
             sub.add_argument("id", nargs="?" if name == "verify" else None)
         if name in {"peek", "query", "verify", "dedup"}:
             sub.add_argument("--json", action="store_true")
@@ -336,7 +351,7 @@ def main(argv: list[str] | None = None) -> None:
     if getattr(args, "one_page", False):
         args.json = True
     try:
-        if args.handler not in (_hw, _search):
+        if args.handler not in (_hw, _search, _mcp):
             args.config = resolve_config(data_root=getattr(args, "data_root", None),
                                          projects_root=getattr(args, "projects_root", None))
         args.handler(args)

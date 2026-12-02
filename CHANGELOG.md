@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.2
 
+- Install, inspect, and remove DataHub’s MCP server from nine coding clients with `dhub mcp`. The installer supports user and project settings, dry runs, config backups, and a portable `uvx` command.
 - Switch tabs with Left and Right while preserving cursor movement in text fields.
 - Show marking, model comparison, and quantization shortcuts only on the Models tab. Explain how to start a comparison.
 

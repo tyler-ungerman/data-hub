@@ -155,29 +155,23 @@ Remote transfers use rsync over SSH, the AWS CLI or a configured `rclone_remote`
 
 ### MCP clients
 
-`dhub mcp` runs the built-in read-only stdio server. It exposes catalog listing and details, hardware detection, model and dataset search, and dataset previews.
+Run `dhub mcp install` to find your coding clients and confirm setup in an interactive terminal. It supports Claude Code, Codex, Grok, OpenCode, Gemini CLI, Cursor, Windsurf, Claude Desktop, and VS Code.
 
-For **Claude Code**, put this in the project’s `.mcp.json`. For **Cursor**, use the same JSON in `.cursor/mcp.json` or `~/.cursor/mcp.json`.
-
-```json
-{
-  "mcpServers": {
-    "datahub": {"command": "dhub", "args": ["mcp"]}
-  }
-}
+```sh
+dhub mcp install --dry-run               # Preview the commands and config changes
+dhub mcp install --all                   # Install for all detected clients without a prompt
+dhub mcp status                          # Show which clients have the server configured
+dhub mcp install codex claude-code       # Install for selected clients
+dhub mcp install cursor --scope project  # Write the repo-local config from inside the repo
+dhub mcp uninstall cursor --scope project
+dhub mcp json --copy                     # Get a standard JSON snippet for other clients
 ```
 
-For **Codex**, add this to `~/.codex/config.toml`.
+The default user scope uses an absolute launcher path for clients with a minimal PATH. Add `--use-uvx` to `install` or `json` to launch through `uvx --from datahub-cli dhub mcp`. Use `--name` to select a custom server name and `--json` on `status`, `install`, or `uninstall` to script the results.
 
-```toml
-[mcp_servers.datahub]
-command = "dhub"
-args = ["mcp"]
-startup_timeout_sec = 10
-tool_timeout_sec = 90
-```
+The installer backs up existing config files before changing them and preserves unrelated settings. Project scope requires client support and is unavailable for Windsurf and Claude Desktop. Restart or reload an open client if it does not pick up the change.
 
-If the client launches with a different PATH, use the absolute path to the `dhub` executable.
+`dhub mcp` and `dhub mcp serve` both run the read-only stdio server. It exposes catalog listing and details, hardware detection, model and dataset search, and dataset previews.
 
 ## Python API
 
