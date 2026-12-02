@@ -22,6 +22,8 @@ A GitHub repository rename changes the identity PyPI checks, including when GitH
 
 Build and test the release commit, verify CI has passed, and run the [Publish to PyPI workflow](https://github.com/tyler-ungerman/dhub/actions/workflows/publish.yml) manually to check publishing authorization without uploading. After the check passes, publish a GitHub Release from that commit with the corresponding version tag. The `Publish to PyPI` workflow builds and tests both artifacts before publishing. Verify the result by running `uvx --from datahub-cli==0.4.0 dhub --version`.
 
+If the release event fails to start the workflow, run **Publish to PyPI** manually on `main` and enter the published tag in `release_tag`. Leaving it blank runs the authorization check.
+
 ## Visual assets
 
 The walkthrough and screenshots live in `docs/assets/`. The GitHub social card is `docs/assets/social-preview.png`. Upload it in the repository’s **Settings → Social preview**. Use application captures from a demo catalog when updating the walkthrough.
