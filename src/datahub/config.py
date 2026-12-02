@@ -10,6 +10,8 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+DEFAULT_THEME = "monochrome"
+
 
 @dataclass(frozen=True)
 class Config:
@@ -20,7 +22,7 @@ class Config:
     discovery: dict[str, bool] = field(default_factory=dict)
     archive_root: Path | None = None
     remotes: dict[str, dict[str, str]] = field(default_factory=dict)
-    theme: str = "midnight"
+    theme: str = DEFAULT_THEME
     catalog_file: Path | None = None
 
     @property
@@ -73,11 +75,11 @@ def resolve_config(*, data_root: str | Path | None = None,
     if not isinstance(remotes, dict) or not all(isinstance(remote, dict) for remote in remotes.values()):
         raise ValueError("[remotes] must contain named remote tables")
     ui = settings.get("ui", {})
-    if not isinstance(ui, dict) or not isinstance(ui.get("theme", "midnight"), str):
+    if not isinstance(ui, dict) or not isinstance(ui.get("theme", DEFAULT_THEME), str):
         raise ValueError("[ui] theme must be a string")  # noqa: TRY004 - invalid config values are reported by the CLI.
     return Config(absolute(data or settings.get("data_root") or Path.home() / "data"),
                   absolute(projects) if projects else None, roots("dataset_roots"), roots("model_roots"),
-                  discovery, absolute(archive) if archive else None, remotes, ui.get("theme", "midnight"))
+                  discovery, absolute(archive) if archive else None, remotes, ui.get("theme", DEFAULT_THEME))
 
 
 def _read_settings(path: Path) -> dict:

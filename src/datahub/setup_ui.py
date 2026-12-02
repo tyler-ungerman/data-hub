@@ -16,7 +16,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Button, Checkbox, Input, Select, Static
 
 from . import discover, mcp_install
-from .config import Config, save_preferences
+from .config import DEFAULT_THEME, Config, save_preferences
 from .themes import PALETTES
 
 CACHE_NAMES = {
@@ -68,7 +68,7 @@ class SetupView(VerticalScroll):
                 with Vertical(classes="setup-section"):
                     yield Static("Appearance", classes="setup-heading")
                     yield Select([(palette.label, name) for name, palette in PALETTES.items()],
-                                 value=self.config.theme if self.config.theme in PALETTES else "midnight",
+                                 value=self.config.theme if self.config.theme in PALETTES else DEFAULT_THEME,
                                  allow_blank=False, id="setup-theme")
                 with Vertical(classes="setup-section"):
                     yield Static("Storage roots", classes="setup-heading")
@@ -112,7 +112,7 @@ class SetupView(VerticalScroll):
 
     def show_agents(self, results: list[mcp_install.Result]) -> None:
         cards = Text()
-        palette = PALETTES.get(self.config.theme, PALETTES["midnight"])
+        palette = PALETTES.get(self.config.theme, PALETTES[DEFAULT_THEME])
         for result in results:
             if cards:
                 cards.append("\n")

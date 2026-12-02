@@ -7,12 +7,6 @@ A hardware-aware terminal UI, local catalog, and MCP server for ML models, GGUF 
 [![CI](https://img.shields.io/github/actions/workflow/status/tyler-ungerman/data-hub/ci.yml?branch=main&label=CI)](https://github.com/tyler-ungerman/data-hub/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-<!-- Add recordings here once the files exist.
-![DataHub terminal demo](docs/assets/demo.gif)
-![Model search and hardware fit](docs/assets/tui-models.png)
-![Coding agent calling DataHub MCP](docs/assets/mcp-demo.png)
--->
-
 ## Try in 5 seconds
 
 ```bash
@@ -23,11 +17,15 @@ uv tool install datahub-cli
 
 Open `dhub` after installing. The first launch discovers models and datasets in existing caches in the background. Press **4** for Setup or **?** for shortcuts. Use `pip install datahub-cli` if you manage tools with pip. Requires Python 3.11+. The `dhub` alias avoids collisions with Acryl Data’s `datahub` command.
 
+![DataHub walkthrough showing model search, quantization planning, SQL preview, and theme switching](docs/assets/demo.gif)
+
 ## What you can do
 
 ### Find models and datasets
 
 Search Hugging Face and Ollama for models, and Hugging Face, OpenML, and Kaggle for datasets. Compare estimated RAM, tokens per second, quantization, and context on your hardware. Search with quick filters in the TUI or use `dhub sm` and `dhub sd` from the shell.
+
+![Model search and hardware fit in the Classic Red theme](docs/assets/tui-models.png)
 
 ### Pull and run GGUF bundles
 
@@ -53,6 +51,8 @@ dhub mcp status
 ```
 
 You can also wire clients from **4 → Setup**. Supported clients include Claude Code, Codex, Grok, OpenCode, Gemini CLI, Cursor, Windsurf, Claude Desktop, and VS Code. `dhub mcp` runs the read-only stdio server with tools for catalog lookup, discovery search, hardware, and dataset preview. Use `dhub mcp json --copy` to copy a configuration for another client. See `dhub mcp install --help` for project scope and dry runs.
+
+![DataHub MCP stdio tool call and returned rows from a demo dataset](docs/assets/mcp-demo.png)
 
 ## How it compares
 
@@ -101,7 +101,7 @@ Scrolling near the bottom loads more results automatically. `m` requests the nex
 
 ## Configuration
 
-Setup lets you switch themes, add storage roots, rescan caches, and wire agents. Settings go to `~/.config/datahub/config.toml`, or the platform equivalent. The precedence for the primary and projects roots is CLI flags, environment variables, configuration file, then defaults. Use `DATA_ROOT` to override the default `~/data` and `PROJECTS_ROOT` to set the optional project scan location.
+Setup lets you switch themes, add storage roots, rescan caches, and wire agents. Monochrome is the default, and Classic Red is available in the theme selector. Settings go to `~/.config/datahub/config.toml`, or the platform equivalent. The precedence for the primary and projects roots is CLI flags, environment variables, configuration file, then defaults. Use `DATA_ROOT` to override the default `~/data` and `PROJECTS_ROOT` to set the optional project scan location.
 
 ```toml
 data_root = "~/data"
@@ -110,7 +110,7 @@ model_roots = ["/mnt/models"]
 projects_root = "~/projects"
 
 [ui]
-theme = "midnight"
+theme = "monochrome"
 
 [discovery]
 enabled = true

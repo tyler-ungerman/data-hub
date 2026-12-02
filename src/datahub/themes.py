@@ -28,6 +28,8 @@ class Palette:
 
 
 PALETTES = {
+    "classic": Palette("Classic Red", "#080808", "#171313", "#48282b", "#f5eeee", "#c0adad",
+                       "#ff6570", "#60212a", "#55c679", "#e1ad4f", "#ff6871"),
     "midnight": Palette("Midnight", "#0d1117", "#161b22", "#30363d", "#e6edf3", "#8b949e",
                         "#58a6ff", "#223959", "#3fb950", "#d29922", "#f85149"),
     "catppuccin": Palette("Catppuccin Mocha", "#1e1e2e", "#29283d", "#45475a", "#cdd6f4", "#a6adc8",

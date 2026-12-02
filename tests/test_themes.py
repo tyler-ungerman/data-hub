@@ -48,6 +48,7 @@ def test_themes_persist_and_setup_edits_only_preferences(home, monkeypatch):
         app = DataHubApp(config=resolve_config())
         async with app.run_test(size=(143, 55)) as pilot:
             await app.workers.wait_for_complete()
+            assert app.theme == "monochrome"
             await pilot.press("4")
             chooser = app.query_one("#setup-theme", Select)
             for theme, palette in PALETTES.items():

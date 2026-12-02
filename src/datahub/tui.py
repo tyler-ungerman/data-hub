@@ -40,7 +40,7 @@ from textual.widgets import (
 )
 
 from . import archive, catalog, gguf, mcp_install, preview, providers, runner
-from .config import Config, folder_name, resolve_config
+from .config import DEFAULT_THEME, Config, folder_name, resolve_config
 from .hardware import HardwareProfile, detect_hardware, parse_memory
 from .progress import PullProgress
 from .providers import SearchItem, SearchOptions
@@ -55,7 +55,7 @@ from .setup_ui import CACHE_NAMES, SetupView
 from .themes import PALETTES, Palette
 
 
-def _fit_badge(verdict: str, palette: Palette = PALETTES["midnight"]) -> Text:
+def _fit_badge(verdict: str, palette: Palette = PALETTES[DEFAULT_THEME]) -> Text:
     labels = {
         "FAST": ("● FAST", palette.success), "GOOD": ("◐ GOOD", palette.accent),
         "OK(CPU)": ("◐ CPU FIT", palette.accent), "TIGHT": ("▲ TIGHT", palette.warning),
@@ -468,7 +468,7 @@ class CompareModal(ResultsModal):
 
 class PlanModal(ResultsModal):
     def __init__(self, item: SearchItem, tiers: list[QuantTier], max_context: int, config: Config, hardware,
-                 *, local_id: str | None = None, palette: Palette = PALETTES["midnight"]):
+                 *, local_id: str | None = None, palette: Palette = PALETTES[DEFAULT_THEME]):
         super().__init__()
         self.item, self.config, self.hardware, self.max_context = item, config, hardware, max_context
         self.local_id = local_id
@@ -855,7 +855,7 @@ class DataHubApp(App[None]):
         super().__init__()
         self.config = config or resolve_config()
         if self.config.theme not in PALETTES:
-            self.config = replace(self.config, theme="midnight")
+            self.config = replace(self.config, theme=DEFAULT_THEME)
         for name, palette in PALETTES.items():
             self.register_theme(palette.theme(name))
         self.theme = self.config.theme
@@ -1001,7 +1001,7 @@ class DataHubApp(App[None]):
 
     @property
     def palette(self) -> Palette:
-        return PALETTES.get(self.theme, PALETTES["midnight"])
+        return PALETTES.get(self.theme, PALETTES[DEFAULT_THEME])
 
     def _responsive(self, width: int, *, force: bool = False) -> None:
         self.screen.set_class(width < 72, "-narrow")
