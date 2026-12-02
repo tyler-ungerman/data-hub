@@ -416,9 +416,9 @@ class DataHubApp(App[None]):
         Binding("escape", "focus_results", "Results", show=False),
         Binding("m", "more", "More"),
         Binding("p", "pull_selected", "Pull"),
-        Binding("c", "mark", "Mark"),
-        Binding("v", "compare", "Compare"),
-        Binding("x", "plan", "Quant plan"),
+        Binding("c", "mark", "Mark", tooltip="Mark or unmark a model for this session’s comparison"),
+        Binding("v", "compare", "Compare", tooltip="Compare two or more marked models side by side"),
+        Binding("x", "plan", "Quant plan", tooltip="Compare memory, speed, and fit across quantization options"),
         Binding("r", "refresh_active", "Refresh", show=False),
         Binding("q", "quit", "Quit"),
     ]
@@ -658,6 +658,13 @@ class DataHubApp(App[None]):
         key, _ = table.coordinate_to_cell_key(table.cursor_coordinate)
         return self.browsers[prefix].items.get(key.value)
 
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action in {"mark", "compare", "plan"}:
+            return self.active == "m"
+        if action in {"more", "pull_selected"}:
+            return self.active in self.browsers
+        return super().check_action(action, parameters)
+
     def action_switch_tab(self, tab: str):
         self.query_one("#tabs", TabbedContent).active = tab
         self._table(_TABS[tab]).focus()
@@ -665,6 +672,7 @@ class DataHubApp(App[None]):
     @on(TabbedContent.TabActivated)
     def tab_activated(self, event: TabbedContent.TabActivated):
         self.active = _TABS[event.pane.id]
+        self.refresh_bindings()
         if self.active in self.browsers and self.browsers[self.active].options is None:
             self._start_search(self.active)
 
@@ -925,11 +933,19 @@ class DataHubApp(App[None]):
             self._status("Up to six models can be marked.")
             return
         self._table("m").update_cell(key, "compare", Text("[*]" if key in self.marked else ""))
-        self._status(f"{len(self.marked)} models marked")
+        count = len(self.marked)
+        if count == 0:
+            self._status("No models marked. Press C on a model to mark it for comparison.")
+        elif count == 1:
+            self._status("1 model marked. Mark another with C, then press V to compare.")
+        else:
+            self._status(f"{count} models marked. Press V to compare them.")
 
     def action_compare(self):
-        if self.marked:
-            self.push_screen(CompareModal(list(self.marked.values())))
+        if len(self.marked) < 2:
+            self._status("Mark at least two models with C, then press V to compare.")
+            return
+        self.push_screen(CompareModal(list(self.marked.values())))
 
     def action_plan(self):
         if self.active == "m" and (item := self._selected("m")):

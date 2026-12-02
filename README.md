@@ -43,12 +43,14 @@ Use `--one-page` for a JSON page with a `next_cursor`, then pass it to `--cursor
 | `Tab` / `Shift+Tab` | Move between controls |
 | `Enter` in a search field | Search and focus results |
 | `Esc` | Close a dialog or return focus to results |
-| `m` | Load another page |
+| `m` | Load another page on Models or Datasets |
 | `p` or Enter on a remote result | Open the pull dialog |
 | Enter on a local item | Preview a dataset or open the model launch dialog |
-| `c`, `v` | Mark a model and compare marked models |
-| `x` | Open the seven-tier quantization plan |
+| `c` / `v` | On Models, mark or unmark results and compare two or more marked models |
+| `x` | On Models, see how seven quantization options affect memory use and fit |
 | `q` | Quit |
+
+On the Models tab, press `c` on up to six results to add them to a comparison. The `Cmp` column shows `[*]` for marked models. Press `v` to see their specs side by side. Marks last for the current TUI session.
 
 Press Enter on a result to open its pull dialog. Use the arrow keys in the category dropdown and Tab to edit the fields. Enter on a text field submits the pull.
 

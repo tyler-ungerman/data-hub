@@ -182,3 +182,60 @@ def test_dataset_sizes_enrich_after_page_and_local_preview(tmp_path, monkeypatch
                 release.set()
 
     asyncio.run(exercise())
+
+
+def test_footer_scopes_model_actions_and_guides_comparison(tmp_path, monkeypatch):
+    from textual.widgets import Footer
+
+    from datahub.scoring import ModelSpec, score_model
+    from datahub.tui import CompareModal, PlanModal
+
+    def search(kind, options, hardware, context, **kwargs):
+        if kind == "datasets":
+            return providers.SearchPage([], None)
+        specs = [ModelSpec("test/first", 1_000_000_000), ModelSpec("test/second", 2_000_000_000)]
+        return providers.SearchPage([
+            providers.SearchItem("hf", spec.id, model=spec, fit=score_model(spec, hardware, context))
+            for spec in specs
+        ], None)
+
+    monkeypatch.setattr(providers, "search", search)
+
+    async def exercise():
+        app = DataHubApp(config=Config(tmp_path / "data"))
+        async with app.run_test(size=(140, 38)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+
+            def footer_keys():
+                return {widget.key: widget for widget in app.query_one(Footer).query("FooterKey")}
+
+            assert {"c", "v", "x", "p", "m"} <= footer_keys().keys()
+            await pilot.press("v")
+            assert "Mark at least two models" in str(app.query_one("#status-bar", Static).render())
+            await pilot.press("c", "down", "c")
+            assert len(app.marked) == 2
+
+            await pilot.click("#--content-tab-tab-datasets")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert {"c", "v", "x"}.isdisjoint(footer_keys())
+            assert {"p", "m"} <= footer_keys().keys()
+            await pilot.press("v", "x", "c")
+            assert len(app.screen_stack) == 1 and len(app.marked) == 2
+
+            await pilot.press("3")
+            await pilot.pause()
+            assert {"c", "v", "x", "p", "m"}.isdisjoint(footer_keys())
+            await pilot.press("1")
+            await pilot.pause()
+            assert {"c", "v", "x"} <= footer_keys().keys()
+            await pilot.click(footer_keys()["v"])
+            assert isinstance(app.screen, CompareModal)
+            assert len(app.screen.query_one(DataTable).columns) == 3
+            await pilot.press("escape")
+            await pilot.pause()
+            await pilot.click(footer_keys()["x"])
+            assert isinstance(app.screen, PlanModal)
+
+    asyncio.run(exercise())

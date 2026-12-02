@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Show marking, model comparison, and quantization shortcuts only on the Models tab. Explain how to start a comparison.
+
 ## 0.2.1
 
 - Resolve Hugging Face dataset sizes and format exact row counts and scale ranges. Enrich visible rows asynchronously in the terminal UI.
