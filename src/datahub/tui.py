@@ -981,6 +981,9 @@ class DataHubApp(App[None]):
         self._start_search("m")
 
     def on_unmount(self) -> None:
+        for state in self.browsers.values():
+            if state.timer is not None:
+                state.timer.stop()
         if self._catalog_temp is not None:
             self._catalog_temp.cleanup()
 
@@ -989,7 +992,8 @@ class DataHubApp(App[None]):
             self._responsive(event.size.width)
 
     def _status(self, message: str):
-        self.query_one("#status-bar", Static).update(Text(message))
+        for status in self.query("#status-bar").results(Static):
+            status.update(Text(message))
 
     @property
     def palette(self) -> Palette:
@@ -1146,6 +1150,8 @@ class DataHubApp(App[None]):
         if state.timer is not None:
             state.timer.stop()
             state.timer = None
+        if not self.query(f"#{prefix}-maxgb"):
+            return
         try:
             options = self._options(prefix)
         except ValueError as error:
@@ -1167,7 +1173,8 @@ class DataHubApp(App[None]):
 
     def _set_spinner(self) -> None:
         state = self.browsers.get(self.active)
-        self.query_one("#page-spinner").display = bool(state and state.busy)
+        for spinner in self.query("#page-spinner"):
+            spinner.display = bool(state and state.busy)
 
     def _initial_target(self) -> int:
         return max(60, self.size.height + 20)
@@ -1206,7 +1213,7 @@ class DataHubApp(App[None]):
             while True:
                 page = await asyncio.to_thread(providers.search, _BROWSER[prefix], options, self.hw,
                                                self.max_context, cursor=cursor, page_size=60)
-                if state.generation != generation:
+                if state.generation != generation or not self.query(f"#{prefix}-table"):
                     return
                 state.cursors.add(cursor)
                 state.cursor = page.next_cursor if page.next_cursor not in state.cursors else None
@@ -1233,7 +1240,7 @@ class DataHubApp(App[None]):
             if state.generation == generation:
                 state.busy = False
                 self._set_spinner()
-        if state.generation != generation:
+        if state.generation != generation or not self.query(f"#{prefix}-table"):
             return
         detail = f" · {'; '.join(sorted(state.errors))}" if state.errors else ""
         if self.active == prefix:
@@ -1277,7 +1284,7 @@ class DataHubApp(App[None]):
         future = providers.dataset_stats_future(item)
         stats = await asyncio.shield(asyncio.wrap_future(future))
         state = self.browsers["d"]
-        if generation != state.generation or key not in state.items:
+        if generation != state.generation or key not in state.items or not self.query("#d-table"):
             return
         state.stats_pending.discard(key)
         result = providers.apply_dataset_stats(item, stats)
@@ -1311,6 +1318,12 @@ class DataHubApp(App[None]):
             state = self.browsers[prefix]
             if state.timer is not None:
                 state.timer.stop()
+                state.timer = None
+            try:
+                if state.options == self._options(prefix):
+                    return
+            except ValueError:
+                pass  # The debounced action reports invalid filters.
             state.timer = self.set_timer(0.40, partial(self._start_search, prefix))
 
     @on(Input.Submitted)
@@ -1606,6 +1619,8 @@ class DataHubApp(App[None]):
             self.query_one("#pull-progress").display = False
 
     def _refresh_local(self, action: str = ""):
+        if not self.query("#l-table"):
+            return
         if action == "deps-btn" and self.config.projects_root is None:
             self._status("Add a Projects root in Setup before scanning dependencies.")
             return
@@ -1656,7 +1671,7 @@ class DataHubApp(App[None]):
         except (OSError, ValueError, sqlite3.Error, SystemExit) as error:
             self._status(str(error))
         else:
-            if generation == self._catalog_generation:
+            if generation == self._catalog_generation and self.query("#l-table"):
                 self._catalog_config = config
                 self.local_items = rows
                 self._render_local()
@@ -1664,8 +1679,9 @@ class DataHubApp(App[None]):
                     self._status(f"{len(rows)} catalog items indexed")
         finally:
             self.local_busy = False
-        self._render_hardware()
-        self.query_one(SetupView).refresh_storage(self.config, self.local_items)
+        if self.query(SetupView):
+            self._render_hardware()
+            self.query_one(SetupView).refresh_storage(self.config, self.local_items)
 
     def rescan_caches(self) -> None:
         self._refresh_local("discover")
@@ -1696,8 +1712,9 @@ class DataHubApp(App[None]):
         except (OSError, ValueError) as error:
             self.notify(str(error), severity="error")
             return
-        self.query_one(SetupView).show_agents(self.agent_states)
-        self._render_hardware()
+        if self.query(SetupView):
+            self.query_one(SetupView).show_agents(self.agent_states)
+            self._render_hardware()
 
     def _render_hardware(self):
         hw = self.hw
