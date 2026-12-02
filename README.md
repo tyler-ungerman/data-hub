@@ -37,7 +37,8 @@ Use `--one-page` for a JSON page with a `next_cursor`, then pass it to `--cursor
 
 | Key | Action |
 | --- | --- |
-| `1`, `2`, `3` | Switch between Models, Datasets, and Local Catalog |
+| ← / → or `1`, `2`, `3` | Switch between Models, Datasets, and Local Catalog |
+| `Shift` + ← / → | Scroll a results table horizontally |
 | `/` | Focus the active tab’s search or filter input |
 | ↑ / ↓ | Move between results or options in an open dropdown |
 | `Tab` / `Shift+Tab` | Move between controls |

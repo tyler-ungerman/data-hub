@@ -239,3 +239,50 @@ def test_footer_scopes_model_actions_and_guides_comparison(tmp_path, monkeypatch
             assert isinstance(app.screen, PlanModal)
 
     asyncio.run(exercise())
+
+
+def test_arrow_keys_switch_tabs_and_preserve_editing(tmp_path, monkeypatch):
+    from textual.widgets import Input, TabbedContent
+
+    from datahub.tui import PreviewModal
+
+    monkeypatch.setattr(providers, "search", lambda *args, **kwargs: providers.SearchPage([], None))
+
+    async def exercise():
+        config = Config(tmp_path / "data")
+        app = DataHubApp(config=config)
+        async with app.run_test(size=(120, 35)) as pilot:
+            tabs = app.query_one(TabbedContent)
+            for key, tab, table in (
+                ("left", "tab-models", "m"),
+                ("right", "tab-datasets", "d"),
+                ("right", "tab-local", "l"),
+                ("right", "tab-local", "l"),
+                ("left", "tab-datasets", "d"),
+                ("left", "tab-models", "m"),
+            ):
+                await pilot.press(key)
+                assert tabs.active == tab
+                assert app.query_one(f"#{table}-table", DataTable).has_focus
+
+            await pilot.press("/", "a", "b", "left", "z", "right")
+            query = app.query_one("#m-query", Input)
+            assert tabs.active == "tab-models"
+            assert query.value == "azb" and query.cursor_position == 3
+            await pilot.press("escape", "right")
+            assert tabs.active == "tab-datasets"
+
+            dataset_table = app.query_one("#d-table", DataTable)
+            dataset_table.add_row("x" * 200, "source", "scale", "-", "-", "-")
+            await pilot.pause()
+            await pilot.press("shift+right")
+            await pilot.pause(0.35)
+            assert tabs.active == "tab-datasets" and dataset_table.scroll_x > 0
+
+            app.push_screen(PreviewModal(config, "missing"))
+            await pilot.pause()
+            await pilot.press("left", "right")
+            assert isinstance(app.screen, PreviewModal)
+            assert tabs.active == "tab-datasets"
+
+    asyncio.run(exercise())

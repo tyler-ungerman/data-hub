@@ -412,6 +412,10 @@ class DataHubApp(App[None]):
         Binding("1", "switch_tab('tab-models')", "Models"),
         Binding("2", "switch_tab('tab-datasets')", "Datasets"),
         Binding("3", "switch_tab('tab-local')", "Local"),
+        Binding("left", "step_tab(-1)", "Previous tab", show=False, priority=True),
+        Binding("right", "step_tab(1)", "Next tab", show=False, priority=True),
+        Binding("shift+left", "scroll_results(-1)", "Scroll results left", show=False),
+        Binding("shift+right", "scroll_results(1)", "Scroll results right", show=False),
         Binding("/", "focus_search", "Search"),
         Binding("escape", "focus_results", "Results", show=False),
         Binding("m", "more", "More"),
@@ -659,6 +663,14 @@ class DataHubApp(App[None]):
         return self.browsers[prefix].items.get(key.value)
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "step_tab":
+            focused = self.focused
+            return not isinstance(self.screen, ModalScreen) and (
+                focused is None or not any(isinstance(widget, (Input, Select))
+                                           for widget in (focused, *focused.ancestors))
+            )
+        if action == "scroll_results":
+            return not isinstance(self.screen, ModalScreen) and isinstance(self.focused, DataTable)
         if action in {"mark", "compare", "plan"}:
             return self.active == "m"
         if action in {"more", "pull_selected"}:
@@ -668,6 +680,20 @@ class DataHubApp(App[None]):
     def action_switch_tab(self, tab: str):
         self.query_one("#tabs", TabbedContent).active = tab
         self._table(_TABS[tab]).focus()
+
+    def action_step_tab(self, direction: int) -> None:
+        current = self.query_one("#tabs", TabbedContent).active
+        tabs = tuple(_TABS)
+        index = tabs.index(current) + direction
+        if 0 <= index < len(tabs):
+            self.action_switch_tab(tabs[index])
+
+    def action_scroll_results(self, direction: int) -> None:
+        table = self._table(self.active)
+        if direction < 0:
+            table.action_scroll_left()
+        else:
+            table.action_scroll_right()
 
     @on(TabbedContent.TabActivated)
     def tab_activated(self, event: TabbedContent.TabActivated):

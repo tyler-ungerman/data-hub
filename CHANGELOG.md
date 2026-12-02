@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Switch tabs with Left and Right while preserving cursor movement in text fields.
 - Show marking, model comparison, and quantization shortcuts only on the Models tab. Explain how to start a comparison.
 
 ## 0.2.1
