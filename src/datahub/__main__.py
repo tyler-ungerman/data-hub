@@ -1,4 +1,4 @@
-"""Allow installed DataHub to run via python -m datahub."""
+"""Run Dhub via its Python module."""
 
 from .cli import main
 

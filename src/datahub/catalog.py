@@ -1019,7 +1019,7 @@ def cmd_info(args: argparse.Namespace) -> None:
             more = f" (+{len(locs) - 3} more)" if len(locs) > 3 else ""
             print(f"    - {proj}: {preview}{more}")
     else:
-        print("  Used by: (none indexed — run `datahub used --refresh` to scan projects)")
+        print("  Used by: (none indexed — run `dhub used --refresh` to scan projects)")
 
 
 def cmd_used(args: argparse.Namespace) -> None:
@@ -1053,7 +1053,7 @@ def cmd_used(args: argparse.Namespace) -> None:
                 """
             ).fetchall()
             if not rows:
-                print("No references indexed yet. Run datahub used --refresh.")
+                print("No references indexed yet. Run dhub used --refresh.")
                 return
             print(f"{'ID':<38} {'REFS':>5}  PROJECTS")
             print("-" * 78)
@@ -1172,7 +1172,7 @@ def cmd_note(args: argparse.Namespace) -> None:
         cur_ds = conn.execute("UPDATE datasets SET notes = ? WHERE id = ?", (args.note, args.id))
         cur_m = conn.execute("UPDATE models SET notes = ? WHERE id = ?", (args.note, args.id))
         if cur_ds.rowcount + cur_m.rowcount == 0:
-            raise SystemExit(f"Not found in catalog: {args.id} (run datahub scan first)")
+            raise SystemExit(f"Not found in catalog: {args.id} (run dhub scan first)")
     print(f"Updated note for {args.id}")
 
 

@@ -16,6 +16,7 @@ from rich.console import Console
 from rich.progress import BarColumn, Progress, TaskProgressColumn, TextColumn
 
 from . import __version__, catalog, providers
+from ._branding import PRODUCT_NAME, TAGLINE
 from .config import create_directories, resolve_config, save_config, shell_exports
 from .hardware import detect_hardware, parse_memory
 from .progress import PullProgress
@@ -369,8 +370,8 @@ def _add_features(commands) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Search model and dataset registries and manage your local catalog.")
-    parser.add_argument("--version", action="version", version=f"datahub {__version__}")
+    parser = argparse.ArgumentParser(prog="dhub", description=f"{PRODUCT_NAME} — {TAGLINE}")
+    parser.add_argument("--version", action="version", version=f"{PRODUCT_NAME} {__version__}")
     catalog.add_root_flags(parser)
     parser.add_argument("--memory", type=_memory, help="Simulate usable memory, e.g. 24G or 512MiB")
     parser.add_argument("--max-context", type=_positive_int, default=8192,

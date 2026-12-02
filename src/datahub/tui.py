@@ -40,6 +40,7 @@ from textual.widgets import (
 )
 
 from . import archive, catalog, gguf, mcp_install, preview, providers, runner
+from ._branding import PRODUCT_NAME
 from .config import DEFAULT_THEME, Config, folder_name, resolve_config
 from .hardware import HardwareProfile, detect_hardware, parse_memory
 from .progress import PullProgress
@@ -703,7 +704,7 @@ class HelpModal(ModalScreen[None]):
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="help-box"):
-            yield Static("DataHub keyboard guide", id="help-heading")
+            yield Static(f"{PRODUCT_NAME} keyboard guide", id="help-heading")
             yield Static(Text(
                 "Hardware fit\n"
                 "● FAST · Fits comfortably with high estimated throughput.\n"
@@ -764,7 +765,7 @@ def _cached_schema(item: dict) -> dict:
 
 
 class DataHubApp(App[None]):
-    TITLE = "DATA HUB"
+    TITLE = PRODUCT_NAME
     BINDINGS: ClassVar = [
         Binding("1", "switch_tab('tab-models')", "Models"),
         Binding("2", "switch_tab('tab-datasets')", "Datasets"),
@@ -1730,7 +1731,7 @@ class DataHubApp(App[None]):
         models = len(self.local_items) - datasets
         memory_label = "Unified" if hw.accelerator == "apple_silicon" else "RAM"
         safe = hw.comfortable_gb or hw.vram_gb
-        brand = Text("DATAHUB", style=f"bold {palette.accent}")
+        brand = Text(PRODUCT_NAME.upper(), style=f"bold {palette.accent}")
         brand.append(f"  {hw.chip} · {hw.ram_gb:g} GiB {memory_label} · {safe:g} GiB Safe · {hw.bandwidth_gb_s:g} GB/s",
                      style=palette.text)
         self.query_one("#hw-bar", Static).update(brand)

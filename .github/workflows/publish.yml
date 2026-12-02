@@ -3,6 +3,7 @@ name: Publish to PyPI
 on:
   release:
     types: [published]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -21,8 +22,10 @@ jobs:
         run: |
           cd "$RUNNER_TEMP"
           uv run --isolated --no-project --with "$GITHUB_WORKSPACE"/dist/*.whl datahub --version
-          uv run --isolated --no-project --with "$GITHUB_WORKSPACE"/dist/*.whl datahub hw
-          uv run --isolated --no-project --with "$GITHUB_WORKSPACE"/dist/*.tar.gz datahub --help
+          uv run --isolated --no-project --with "$GITHUB_WORKSPACE"/dist/*.whl dhub --version
+          uv run --isolated --no-project --with "$GITHUB_WORKSPACE"/dist/*.whl datahub-cli --version
+          uv run --isolated --no-project --with "$GITHUB_WORKSPACE"/dist/*.whl dhub hw
+          uv run --isolated --no-project --with "$GITHUB_WORKSPACE"/dist/*.tar.gz dhub --help
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pypi-dist
@@ -41,4 +44,9 @@ jobs:
         with:
           name: pypi-dist
           path: dist/
-      - run: uv publish --trusted-publishing always
+      - name: Check PyPI publisher without uploading
+        if: github.event_name == 'workflow_dispatch'
+        run: uv publish --dry-run --trusted-publishing always
+      - name: Publish the released artifacts
+        if: github.event_name == 'release'
+        run: uv publish --trusted-publishing always

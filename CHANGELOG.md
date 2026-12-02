@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- Introduce Dhub across the terminal UI, CLI, MCP display name, and documentation.
+- Move the GitHub project to [tyler-ungerman/dhub](https://github.com/tyler-ungerman/dhub) and refresh the walkthrough, screenshots, and social preview.
+- Keep the `datahub-cli` package, existing command aliases, Python imports, config paths, catalogs, and MCP identifiers compatible.
+
 ## 0.3.1
 
 - Fill the viewport with at least 60 search results when available. Model and dataset pages load automatically while scrolling.
@@ -19,7 +25,7 @@
 
 ## 0.2.2
 
-- Install, inspect, and remove DataHub’s MCP server from nine coding clients with `dhub mcp`. The installer supports user and project settings, dry runs, config backups, and a portable `uvx` command.
+- Install, inspect, and remove the MCP server from nine coding clients with `dhub mcp`. The installer supports user and project settings, dry runs, config backups, and a portable `uvx` command.
 - Switch tabs with Left and Right while preserving cursor movement in text fields.
 - Show marking, model comparison, and quantization shortcuts only on the Models tab. Explain how to start a comparison.
 
@@ -37,7 +43,7 @@
 - Support a complete keyboard workflow for searching, selecting results, and confirming pulls.
 
 - Search Ollama without an account or API key, with capability filters, pagination, and hardware-aware size selection.
-- Initialize a data directory automatically or with `datahub init`. Configure both roots through flags, environment variables, or TOML.
+- Initialize a data directory automatically or with `dhub init`. Configure both roots through flags, environment variables, or TOML.
 - Add typed Python helpers for catalog paths, hardware detection, and model fit.
 - Add continuous integration and PyPI Trusted Publishing.
 

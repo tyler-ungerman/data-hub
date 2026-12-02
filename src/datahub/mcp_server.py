@@ -12,6 +12,7 @@ from dataclasses import asdict
 from typing import TextIO
 
 from . import __version__, catalog, preview, providers
+from ._branding import PRODUCT_NAME
 from .config import Config
 from .hardware import detect_hardware
 
@@ -128,7 +129,7 @@ def serve(config: Config, stdin: TextIO | None = None, stdout: TextIO | None = N
                     continue
                 initialized = True
                 result = {"protocolVersion": version if version in VERSIONS else VERSIONS[0],
-                          "serverInfo": {"name": "datahub-cli", "version": __version__}, "capabilities": {"tools": {}}}
+                          "serverInfo": {"name": "datahub-cli", "title": PRODUCT_NAME, "version": __version__}, "capabilities": {"tools": {}}}
             elif method == "ping":
                 result = {}
             elif not initialized:

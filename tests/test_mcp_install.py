@@ -301,6 +301,7 @@ def test_module_mcp_still_serves_stdio(tmp_path, serve):
     reply = json.loads(run.stdout)
     assert reply["result"]["protocolVersion"] == "2025-11-25"
     assert reply["result"]["serverInfo"]["name"] == "datahub-cli"
+    assert reply["result"]["serverInfo"]["title"] == "Dhub"
 
 
 def test_opencode_v2_preserves_existing_jsonc(tmp_path, monkeypatch):

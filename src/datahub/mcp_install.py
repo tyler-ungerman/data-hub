@@ -1,4 +1,4 @@
-"""Install DataHub's stdio server in coding clients without extra dependencies."""
+"""Install Dhub's stdio server in coding clients without extra dependencies."""
 
 from __future__ import annotations
 
@@ -774,7 +774,7 @@ def add_commands(parser: argparse.ArgumentParser) -> None:
         sub.add_argument("--dry-run", action="store_true", help="Plan changes without writing")
         sub.add_argument("--json", action="store_true", help="Print a machine-readable result")
         if action == "install":
-            sub.add_argument("--use-uvx", action="store_true", help="Launch the published DataHub package via uvx")
+            sub.add_argument("--use-uvx", action="store_true", help="Launch Dhub via uvx")
     status = subs.add_parser("status", help="Inspect client MCP configuration")
     status.add_argument("--scope", choices=("user", "project"))
     status.add_argument("--name", type=_server_name, default="datahub")

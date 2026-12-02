@@ -27,7 +27,8 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 from urllib.request import Request, urlopen
 
-from . import catalog, gguf
+from . import __version__, catalog, gguf
+from ._branding import PRODUCT_NAME
 from .config import Config, folder_name, resolve_config
 from .hardware import GIB, HardwareProfile, detect_hardware
 from .ollama_search import OllamaCard, parse_search_html
@@ -174,7 +175,7 @@ def _hf_token() -> str | None:
 
 
 def _request(url: str, token: str | None = None) -> Request:
-    request = Request(url, headers={"User-Agent": "datahub-cli/0.1"})
+    request = Request(url, headers={"User-Agent": f"{PRODUCT_NAME}/{__version__}"})
     if token:
         request.add_unredirected_header("Authorization", f"Bearer {token}")
     return request
@@ -304,7 +305,7 @@ def fetch_hf_dataset_stats(repo_id: str) -> DatasetStats:
         viewer = DatasetStats(original or parquet or None, rows, bool(payload.get("partial")))
         if original:
             return viewer
-        # The converted subset can be much smaller than the repository pulled by DataHub.
+        # The converted subset can be much smaller than the repository pulled by Dhub.
         # Prefer mainSize when the viewer provides only the converted bytes.
         if viewer.disk_bytes is None and rows == 0:
             viewer = replace(viewer, num_rows=None)
@@ -1136,7 +1137,7 @@ def pull(kind: str, item: SearchItem, name: str | None, *, category: str = "", n
             else:
                 catalog.index_pulled_model(config, target, integrity)
         except (OSError, sqlite3.Error, ValueError) as error:
-            raise ValueError(f"Downloaded to {target}; catalog update failed: {error}. Run datahub scan to index it.") from error
+            raise ValueError(f"Downloaded to {target}; catalog update failed: {error}. Run dhub scan to index it.") from error
     finally:
         lock.rmdir()
     return target
