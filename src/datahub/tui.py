@@ -14,7 +14,7 @@ from typing import ClassVar
 
 from rich.text import Text
 from textual import on
-from textual.app import App, ComposeResult
+from textual.app import App, ComposeResult, SuspendNotSupported
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
@@ -33,7 +33,7 @@ from textual.widgets import (
     TabPane,
 )
 
-from . import catalog, providers
+from . import catalog, preview, providers, runner
 from .config import Config, folder_name, resolve_config
 from .hardware import detect_hardware, parse_memory
 from .progress import PullProgress
@@ -224,8 +224,9 @@ class CompareModal(ResultsModal):
 
 
 class PlanModal(ResultsModal):
-    def __init__(self, item: SearchItem, tiers: list[QuantTier], max_context: int):
+    def __init__(self, item: SearchItem, tiers: list[QuantTier], max_context: int, config: Config, hardware):
         super().__init__()
+        self.item, self.config, self.hardware, self.max_context = item, config, hardware, max_context
         self.heading = f"Quantization plan · {item.id} · {max_context:,} context tokens"
         self.columns = ("Quant", "Weights GiB", "Runtime GiB", "Tokens/s", "Quality", "Fit")
         self.rows = [
@@ -233,6 +234,145 @@ class PlanModal(ResultsModal):
              _number(tier.tok_s), f"{tier.quality}%", _fit_badge(tier.verdict))
             for tier in tiers
         ]
+
+
+    BINDINGS: ClassVar = [Binding("enter", "launch", "Launch", priority=True)]
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="result-box"):
+            yield Static(Text(self.heading), id="result-title")
+            yield DataTable(cursor_type="row", id="result-table")
+            with Horizontal(classes="preview-actions"):
+                yield Button("Launch [Enter]", id="plan-launch")
+                yield Button("Copy Command", id="plan-copy")
+                yield Button("Close [Esc]", id="close-results")
+            yield Static(id="plan-status")
+
+    def _plan(self) -> runner.Launch:
+        with catalog.database(self.config) as conn:
+            rows = conn.execute("SELECT id, schema_json FROM models WHERE status='online'").fetchall()
+        candidates = [self.item.id, f"weights/{providers.default_folder(self.item)}"]
+        if self.item.pull_ref:
+            candidates.extend(row["id"] for row in rows
+                              if json.loads(row["schema_json"] or "{}").get("ollama_model") == self.item.pull_ref)
+        for ident in candidates:
+            try:
+                return runner.prepare(self.config, ident, self.hardware, self.max_context)
+            except SystemExit:
+                continue
+        raise ValueError("Pull or register this model before launching it")
+
+    @on(Button.Pressed, "#plan-launch")
+    def action_launch(self):
+        try:
+            self.app.push_screen(LaunchModal(self._plan()))
+        except (ValueError, OSError) as error:
+            self.query_one("#plan-status", Static).update(Text(str(error)))
+
+    @on(Button.Pressed, "#plan-copy")
+    def copy_plan(self):
+        try:
+            command = self._plan().command()
+        except (ValueError, OSError) as error:
+            self.query_one("#plan-status", Static).update(Text(str(error)))
+            return
+        self.app.copy_to_clipboard(command)
+        self.query_one("#plan-status", Static).update(Text(command))
+
+
+class LaunchModal(ModalScreen[None]):
+    BINDINGS: ClassVar = [Binding("escape", "close", "Close")]
+    CSS = """
+    LaunchModal { align: center middle; background: rgba(0, 0, 0, 0.8); }
+    #launch-box { width: 90%; height: auto; padding: 1 2; background: #080808; border: heavy #4B0082; }
+    """
+
+    def __init__(self, launch: runner.Launch):
+        super().__init__()
+        self.launch = launch
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="launch-box"):
+            yield Static(Text(self.launch.command()))
+            yield Static(id="launch-status")
+            with Horizontal(classes="preview-actions"):
+                yield Button("Launch [Enter]", id="launch-model")
+                yield Button("Copy Command", id="copy-command")
+
+    def action_close(self):
+        self.dismiss()
+
+    @on(Button.Pressed, "#launch-model")
+    def run_model(self):
+        try:
+            with self.app.suspend():
+                self.launch.start()
+        except (ValueError, OSError, subprocess.SubprocessError, SuspendNotSupported, KeyboardInterrupt) as error:
+            message = str(error) or "Launch interrupted"
+            self.query_one("#launch-status", Static).update(Text(message))
+        else:
+            self.dismiss()
+
+    @on(Button.Pressed, "#copy-command")
+    def copy_command(self):
+        self.app.copy_to_clipboard(self.launch.command())
+        self.query_one("#launch-status", Static).update("Command copied.")
+
+
+class PreviewModal(ModalScreen[None]):
+    BINDINGS: ClassVar = [Binding("escape", "close", "Close")]
+    CSS = """
+    PreviewModal { align: center middle; background: rgba(0, 0, 0, 0.8); }
+    #preview-box { width: 94%; height: 85%; padding: 1; background: #080808; border: heavy #4B0082; }
+    #preview-table { height: 1fr; width: 1fr; }
+    #preview-stats { height: 7; }
+    """
+
+    def __init__(self, config: Config, ident: str):
+        super().__init__()
+        self.config, self.ident = config, ident
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="preview-box"):
+            yield Static(Text(self.ident), id="preview-title")
+            yield DataTable(cursor_type="row", id="preview-table")
+            with VerticalScroll(id="preview-stats"):
+                yield Static("Loading preview…", id="preview-summary")
+            if preview._duckdb() is not None:
+                yield Input(placeholder="SELECT * FROM data", id="preview-query")
+
+    def on_mount(self):
+        self.run_worker(self._load(), group="preview", exclusive=True)
+
+    def action_close(self):
+        self.dismiss()
+
+    @on(Input.Submitted, "#preview-query")
+    def submit_query(self, event: Input.Submitted):
+        self.run_worker(self._load(event.value.strip()), group="preview", exclusive=True)
+
+    async def _load(self, sql: str = ""):
+        operation = partial(preview.query, self.config, self.ident, sql) if sql else partial(
+            preview.peek, self.config, self.ident)
+        summary = self.query_one("#preview-summary", Static)
+        try:
+            result = await asyncio.to_thread(operation)
+        except (ValueError, OSError, sqlite3.Error, SystemExit) as error:
+            summary.update(Text(str(error)))
+            return
+        table = self.query_one("#preview-table", DataTable)
+        table.clear(columns=True)
+        columns = list(result["columns"])
+        table.add_columns(*columns)
+        table.add_rows(tuple(Text(str(row.get(column, ""))) for column in columns) for row in result["rows"])
+        if result.get("statistics_scope"):
+            lines = [f"Sample statistics · {len(result['rows'])} rows"]
+            for name, stats in result["columns"].items():
+                detail = ", ".join(f"{key}={value}" for key, value in stats.items() if key != "null_percent")
+                lines.append(f"{name} · {stats['null_percent']:g}% null · {detail}")
+            summary.update(Text("\n".join(lines)))
+        else:
+            summary.update(Text(f"{len(result['rows'])} rows returned"))
 
 
 @dataclass
@@ -244,6 +384,7 @@ class BrowserState:
     timer: Timer | None = None
     items: dict[str, SearchItem] = field(default_factory=dict)
     errors: set[str] = field(default_factory=set)
+    stats_pending: set[str] = field(default_factory=set)
     cursors: set[str] = field(default_factory=set)
 
 
@@ -378,6 +519,7 @@ class DataHubApp(App[None]):
         width: 100%;
         margin-top: 1;
     }
+    .preview-actions { height: 3; }
     #pull-progress { height: 2; background: #120000; padding: 0 2; }
     #pull-progress-text { height: 1; }
     #pull-progress-bar { height: 1; }
@@ -481,7 +623,9 @@ class DataHubApp(App[None]):
         model_table = self.query_one("#m-table", DataTable)
         model_table.add_column("Cmp", key="compare")
         model_table.add_columns("Score", "Model ID", "Params", "Quant", "RAM", "Speed", "Fit", "DLs", "Task")
-        self.query_one("#d-table", DataTable).add_columns("Dataset ID", "Source", "Scale", "Size", "DLs", "Task")
+        datasets = self._table("d")
+        for label in ("Dataset ID", "Source", "Scale", "Size", "DLs", "Task"):
+            datasets.add_column(label, key=label.lower())
         self.query_one("#l-table", DataTable).add_columns("Type", "ID", "Size", "Refs", "Notes")
         self.query_one("#m-table", DataTable).focus()
         self._refresh_local()
@@ -556,6 +700,7 @@ class DataHubApp(App[None]):
         state.generation += 1
         state.options, state.cursor, state.busy = options, None, False
         state.items.clear()
+        state.stats_pending.clear()
         state.errors.clear()
         state.cursors.clear()
         self._table(prefix).clear()
@@ -596,6 +741,8 @@ class DataHubApp(App[None]):
             key = f"{item.source}:{item.id}"
             if key in state.items:
                 continue
+            if prefix == "d" and (item.stats_resolved or item.source != "hf") and not providers.dataset_size_matches(item, options):
+                continue
             state.items[key] = item
             if prefix == "m":
                 tier = item.fit
@@ -605,8 +752,10 @@ class DataHubApp(App[None]):
                               key=key)
             else:
                 ident = f"{item.id} · {item.name}" if item.name else item.id
-                table.add_row(Text(ident), item.source, item.rows_bucket or "—", _disk(item),
+                table.add_row(Text(ident), item.source, item.rows_bucket or "-", item.size_label,
                               _fmt_dls(item.downloads), Text(item.task), key=key)
+        if prefix == "d":
+            self._enrich_visible_datasets()
         state.busy = False
         self.query_one(f"#{prefix}-more-btn", Button).disabled = state.cursor is None
         detail = f" · {'; '.join(sorted(state.errors))}" if state.errors else ""
@@ -615,6 +764,43 @@ class DataHubApp(App[None]):
         if not state.items:
             message = "No matches on this page. Press m for more." if state.cursor else "No matching results."
             self.query_one(f"#{prefix}-inspector", Static).update(Text(message + detail))
+
+    def _enrich_visible_datasets(self, highlighted: str | None = None):
+        state = self.browsers["d"]
+        table = self._table("d")
+        start = int(table.scroll_y)
+        keys = list(state.items)[start:start + max(6, table.size.height)]
+        if highlighted:
+            keys.insert(0, highlighted)
+        for key in keys:
+            item = state.items.get(key)
+            if item and item.source == "hf" and not item.stats_resolved and key not in state.stats_pending:
+                state.stats_pending.add(key)
+                self.run_worker(self._enrich_dataset(key, item, state.generation), group="dataset-stats")
+
+    async def _enrich_dataset(self, key: str, item: SearchItem, generation: int):
+        future = providers.dataset_stats_future(item)
+        stats = await asyncio.shield(asyncio.wrap_future(future))
+        state = self.browsers["d"]
+        if generation != state.generation or key not in state.items:
+            return
+        state.stats_pending.discard(key)
+        result = providers.apply_dataset_stats(item, stats)
+        table = self._table("d")
+        if not providers.dataset_size_matches(result, state.options):
+            del state.items[key]
+            table.remove_row(key)
+            self._enrich_visible_datasets()
+            if not table.row_count:
+                self.query_one("#d-inspector", Static).update("No matches on this page. Press m for more."
+                                                            if state.cursor else "No results match the size filter.")
+            return
+        selected = self._selected("d")
+        state.items[key] = result
+        table.update_cell(key, "size", result.size_label, update_width=True)
+        table.update_cell(key, "scale", result.rows_bucket, update_width=True)
+        if selected and selected.id == item.id and selected.source == item.source:
+            self._inspect_remote("d", result)
 
     @on(Input.Changed)
     @on(Select.Changed)
@@ -663,6 +849,8 @@ class DataHubApp(App[None]):
         state = self.browsers[prefix]
         if item := state.items.get(key):
             self._inspect_remote(prefix, item)
+            if prefix == "d":
+                self._enrich_visible_datasets(key)
             remaining = event.data_table.row_count - event.cursor_row - 1
             if prefix == self.active and remaining <= 5:
                 self._load_page(prefix)
@@ -671,10 +859,21 @@ class DataHubApp(App[None]):
     def row_selected(self, event: DataTable.RowSelected):
         if event.data_table.id in ("m-table", "d-table"):
             self.action_pull_selected()
+        elif event.data_table.id == "l-table":
+            item = self.local_items.get(event.row_key.value)
+            if not item or item["status"] != "online":
+                return
+            if item["kind"] == "dataset":
+                self.push_screen(PreviewModal(self.config, item["id"]))
+            else:
+                try:
+                    self.push_screen(LaunchModal(runner.prepare(self.config, item["id"], self.hw, self.max_context)))
+                except (ValueError, OSError) as error:
+                    self._status(str(error))
 
     def _inspect_remote(self, prefix: str, item: SearchItem):
         lines = [item.id, "", f"Source  {item.source}", f"Task  {item.task or '—'}",
-                 f"Disk  {_disk(item)}", f"Downloads  {item.downloads:,}", f"Likes  {item.likes:,}",
+                 f"Disk  {item.size_label}", f"Downloads  {item.downloads:,}", f"Likes  {item.likes:,}",
                  f"Access  {'Gated' if item.gated else 'Open'}"]
         if item.note:
             lines += ["", item.note]
@@ -715,7 +914,8 @@ class DataHubApp(App[None]):
 
     def action_plan(self):
         if self.active == "m" and (item := self._selected("m")):
-            self.push_screen(PlanModal(item, build_quant_plan(item.model, self.hw, self.max_context), self.max_context))
+            self.push_screen(PlanModal(item, build_quant_plan(item.model, self.hw, self.max_context),
+                                       self.max_context, self.config, self.hw))
 
     def action_pull_selected(self):
         if self.active not in self.browsers:
@@ -821,17 +1021,20 @@ class DataHubApp(App[None]):
         for key, item in self.local_items.items():
             if orphans and item["usages"]:
                 continue
-            if query not in f"{item['id']} {item['notes'] or ''} {item['rel_path']}".casefold():
+            if query not in f"{item['id']} {item['notes'] or ''} {item['rel_path']} {item['tags']} {item['status']} {item['source_adapter']}".casefold():
                 continue
             note = (item["notes"] or "").replace("\n", " ")
-            table.add_row(item["kind"], Text(item["id"]), catalog.fmt_size(item["size_bytes"]),
+            status = item["status"]
+            label = Text(item["id"] + (f" [{status}]" if status != "online" else ""),
+                         style="dim" if status != "online" else "")
+            table.add_row(item["kind"], label, catalog.fmt_size(item["size_bytes"]),
                           len(item["usages"]), Text(note[:48]), key=key)
         if not table.row_count:
             self.query_one("#l-inspector", Static).update("No matching catalog items.")
 
     def _inspect_local(self, item: dict):
-        lines = [item["id"], str(self.config.data_root / item["rel_path"]),
-                 catalog.fmt_size(item["size_bytes"])]
+        lines = [item["id"], str(catalog.item_path(self.config, item)),
+                 catalog.fmt_size(item["size_bytes"]), f"Status  {item['status']} · {item['source_adapter']}"]
         if item.get("notes"):
             lines += ["", f"Notes  {item['notes']}"]
         if item.get("source_url"):

@@ -8,6 +8,7 @@ import math
 import sqlite3
 import subprocess
 import sys
+import tarfile
 from dataclasses import asdict
 from time import monotonic
 
@@ -68,12 +69,13 @@ def _search(args: argparse.Namespace) -> None:
         if models:
             print(f"{'MODEL':<48} {'PARAMS':>8} {'QUANT':<10} {'RAM GiB':>8} {'TOK/S':>8} {'SCORE':>5}  {'FIT':<10} {'PULLS':>10} TASK")
         else:
-            print(f"{'DATASET':<58} {'DOWNLOADS':>10}  {'SCALE':<19} TASK")
+            print(f"{'DATASET':<58} {'DOWNLOADS':>10}  {'SIZE':>11}  {'SCALE':<15} TASK")
     while len(items) < args.limit and cursor not in visited:
         visited.add(cursor)
         page = providers.search(args.kind, options, hw, args.max_context, cursor=cursor,
                                 page_size=min(50, args.limit - len(items)))
-        for item in page.items:
+        page_items = page.items if models else providers.resolve_dataset_page(page.items, options)
+        for item in page_items:
             key = (item.source, item.id)
             if key not in seen:
                 items.append(item)
@@ -100,7 +102,7 @@ def _search(args: argparse.Namespace) -> None:
                       f"{speed:>8} {fit.score:>5}  {fit.verdict:<10} {item.downloads:>10,} {item.task}")
             else:
                 name = f"{item.id} ({item.name})" if item.name else item.id
-                print(f"{name:<58} {item.downloads:>10,}  {item.rows_bucket or '—':<19} {item.task}")
+                print(f"{name:<58} {item.downloads:>10,}  {item.size_label:>11}  {item.rows_bucket or '-':<15} {item.task}")
         if not items:
             print("No results.")
 
@@ -176,6 +178,101 @@ def _init(args: argparse.Namespace) -> None:
     print("\n".join(shell_exports(config)))
 
 
+def _feature_command(args: argparse.Namespace) -> None:
+    config, command = args.config, args.cmd
+    if command == "mcp":
+        from . import mcp_server
+        mcp_server.serve(config)
+        return
+    if command in {"peek", "query"}:
+        from . import preview
+        result = (preview.peek(config, args.id, relative=args.file, limit=args.rows) if command == "peek"
+                  else preview.query(config, args.id, args.sql, limit=args.limit))
+        preview.print_result(result, args.json)
+        return
+    if command in {"run", "serve"}:
+        from . import runner
+        launch = runner.prepare(config, args.id, detect_hardware(args.memory),
+                                args.context or args.max_context, serve=command == "serve", prompt=args.prompt)
+        if args.dry_run:
+            print(launch.command())
+        else:
+            launch.start()
+        return
+    if command in {"remotes", "push", "pull-remote"}:
+        from . import remotes
+        if command == "remotes":
+            for name, remote in config.remotes.items():
+                print(f"{name}  {remote.get('type', '-')}  {remote.get('target', '-')}")
+        else:
+            print(remotes.transfer(config, args.id, args.remote, dry_run=args.dry_run,
+                                   pull=command == "pull-remote", destination=getattr(args, "destination", None)))
+        return
+
+    from . import archive
+    if command == "archive":
+        print(f"Archived {args.id} to {archive.archive(config, args.id)}")
+    elif command == "restore":
+        print(f"Restored {args.id} to {archive.restore(config, args.id)}")
+    elif command == "verify":
+        reports = archive.verify(config, args.id, update=args.update)
+        if args.json:
+            print(json.dumps(reports, indent=2))
+        else:
+            for report in reports:
+                print(f"{report['id']}  {report['status']}  {report.get('sha256', '')}".rstrip())
+                for key in ("missing", "added", "modified"):
+                    if report.get(key):
+                        print(f"  {key}: {', '.join(report[key])}")
+        if any(report["status"] in {"changed", "missing"} for report in reports):
+            raise SystemExit(1)
+    else:
+        report = archive.dedup(config)
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(f"{report['reclaimable_gb']:.3f} GiB potentially reclaimable")
+            for group in report["groups"]:
+                print(f"{catalog.fmt_size(group['reclaimable_bytes'])}  " + " | ".join(group["paths"]))
+
+
+def _add_features(commands) -> None:
+    descriptions = {
+        "mcp": "Run the read-only MCP server", "peek": "Preview a local dataset",
+        "query": "Run read-only SQL over a dataset", "run": "Launch a local model",
+        "serve": "Serve a local model", "verify": "Verify an item against its content manifest",
+        "dedup": "Report duplicate file contents", "archive": "Move an item into a verified compressed archive",
+        "restore": "Restore an archived item", "remotes": "List configured remotes",
+        "push": "Send an item to a remote", "pull-remote": "Fetch an item from a remote",
+    }
+    for name, description in descriptions.items():
+        sub = commands.add_parser(name, help=description)
+        sub.set_defaults(handler=_feature_command)
+        catalog.add_root_flags(sub)
+        if name not in {"mcp", "remotes", "dedup"}:
+            sub.add_argument("id", nargs="?" if name == "verify" else None)
+        if name in {"peek", "query", "verify", "dedup"}:
+            sub.add_argument("--json", action="store_true")
+        if name == "peek":
+            sub.add_argument("--file")
+            sub.add_argument("--rows", type=_positive_int, default=25)
+        if name == "query":
+            sub.add_argument("sql")
+            sub.add_argument("--limit", type=_positive_int, default=50)
+        if name in {"run", "serve", "push", "pull-remote"}:
+            sub.add_argument("--dry-run", action="store_true")
+        if name in {"run", "serve"}:
+            sub.add_argument("--ctx-size", "--context", dest="context", type=_positive_int)
+            sub.add_argument("--prompt")
+        if name == "verify":
+            sub.add_argument("--update", action="store_true")
+        if name in {"push", "pull-remote"}:
+            sub.add_argument("remote")
+        if name == "pull-remote":
+            from pathlib import Path
+            sub.add_argument("--destination", type=Path)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Search model and dataset registries and manage your local catalog.")
     parser.add_argument("--version", action="version", version=f"datahub {__version__}")
@@ -216,6 +313,7 @@ def main(argv: list[str] | None = None) -> None:
             search.add_argument("--max-params", type=_positive_float, help="Maximum parameters in billions")
             search.add_argument("--format", default="", help="Hugging Face format or library filter")
         else:
+            search.add_argument("--min-gb", type=_positive_float, help="Minimum download size in GiB")
             search.add_argument("--size", default="", help=", ".join(providers.DATASET_SIZE_MAP))
             search.add_argument("--modality", default="")
             search.add_argument("--license", default="")
@@ -233,6 +331,7 @@ def main(argv: list[str] | None = None) -> None:
             pull.add_argument("-c", "--category", required=True)
 
     catalog.add_subcommands(commands)
+    _add_features(commands)
     args = parser.parse_args(argv)
     if getattr(args, "one_page", False):
         args.json = True
@@ -243,7 +342,7 @@ def main(argv: list[str] | None = None) -> None:
         args.handler(args)
     except KeyboardInterrupt:
         sys.exit(130)
-    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError, tarfile.TarError) as error:
         parser.exit(1, f"{parser.prog}: {error}\n")
 
 

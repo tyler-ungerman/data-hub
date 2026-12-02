@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+- Resolve Hugging Face dataset sizes and format exact row counts and scale ranges. Enrich visible rows asynchronously in the terminal UI.
+- Scan multiple roots recursively, discover local cache stores in place, register external paths, and retain offline items with their cached schemas.
+- Detect Windows RAM through the native API and expand Windows and Linux GPU detection to AMD and Intel devices.
+- Add a read-only stdio MCP server, dataset previews and DuckDB queries, and local model launch with dry-run commands.
+- Add content verification, duplicate reports, verified archive and restore, and remote transfers with manifests.
+
 ## 0.2.0
 
 - Show pull progress, transfer speed, ETA, and indexing status in the CLI and TUI when the provider supplies progress details.

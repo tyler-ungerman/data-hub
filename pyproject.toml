@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "datahub-cli"
-version = "0.2.0"
+version = "0.3.0"
 description = "Local data catalog and hardware-aware model discovery"
 readme = "README.md"
 license = "MIT"
@@ -33,7 +33,9 @@ dependencies = [
 parquet = ["pyarrow>=15.0.0"]
 onnx = ["onnxruntime>=1.18.0"]
 kaggle = ["kaggle>=1.6.0"]
-all = ["pyarrow>=15.0.0", "onnxruntime>=1.18.0", "kaggle>=1.6.0"]
+duckdb = ["duckdb>=1.1.0"]
+zstandard = ["zstandard>=0.22"]
+all = ["pyarrow>=15.0.0", "onnxruntime>=1.18.0", "kaggle>=1.6.0", "duckdb>=1.1.0", "zstandard>=0.22"]
 
 [project.urls]
 Homepage = "https://github.com/tyler-ungerman/data-hub"
@@ -49,7 +51,7 @@ dhub = "datahub.cli:main"
 packages = ["src/datahub"]
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.8"]
+dev = ["pytest>=8", "ruff>=0.8", "duckdb>=1.1.0"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

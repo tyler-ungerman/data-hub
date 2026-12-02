@@ -89,3 +89,18 @@ def test_dependency_scan_uses_configured_project_root(user_home, tmp_path, capsy
     references = json.loads(capsys.readouterr().out)["used_by"]
     assert [ref["project"] for ref in references] == ["example"]
     assert references[0]["line"] == 1
+
+
+def test_full_config_preserves_tables_when_saving(user_home, tmp_path):
+    file = config_path()
+    file.parent.mkdir(parents=True)
+    file.write_text('dataset_roots = ["~/datasets"]\nmodel_roots = ["~/models"]\n'
+                    'archive_root = "~/cold"\n[discovery]\nenabled = true\nollama = false\n'
+                    '[remotes.box]\ntype = "ssh"\ntarget = "user@host:/srv"\n', encoding="utf-8")
+    main(["init", "--data-root", str(tmp_path / "catalog"), "--save-config"])
+    result = resolve_config()
+    assert result.dataset_roots == (user_home / "datasets",)
+    assert result.model_roots == (user_home / "models",)
+    assert result.archives == user_home / "cold"
+    assert result.discovery == {"enabled": True, "ollama": False}
+    assert result.remotes["box"]["target"] == "user@host:/srv"

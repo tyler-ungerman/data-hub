@@ -120,11 +120,28 @@ def get_db(config: Config | None = None) -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS idx_usages_item ON usages(item_id);
         """
     )
-    # Auto-migrate older catalog.db tables in place
-    for table in ("datasets", "models"):
-        cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
-        if "schema_json" not in cols:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN schema_json TEXT DEFAULT ''")
+    columns = {
+        "schema_json": "TEXT DEFAULT ''", "abs_path": "TEXT DEFAULT ''", "root_name": "TEXT DEFAULT ''",
+        "root_path": "TEXT DEFAULT ''", "volume": "TEXT DEFAULT ''", "source_adapter": "TEXT DEFAULT 'managed'",
+        "status": "TEXT DEFAULT 'online'", "tags": "TEXT DEFAULT '[]'", "manifest": "TEXT DEFAULT ''",
+        "archive_path": "TEXT DEFAULT ''",
+    }
+    # The lock covers column inspection and migration, including concurrent startup.
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for table in ("datasets", "models"):
+            present = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+            for column, definition in columns.items():
+                if column not in present:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            root = config.data_root / table
+            for row in conn.execute(f"SELECT id, rel_path FROM {table} WHERE abs_path = ''").fetchall():
+                rel = row["rel_path"].replace(chr(92), "/")
+                conn.execute(f"""UPDATE {table} SET rel_path=?, abs_path=?, root_name=?, root_path=?, volume=?
+                                 WHERE id=?""",
+                             (rel, (config.data_root / rel).as_posix(), table, root.as_posix(),
+                              Path(root.anchor).as_posix(), row["id"]))
+
     return conn
 
 
@@ -654,7 +671,7 @@ def refresh_usages(conn: sqlite3.Connection, config: Config | None = None) -> in
                             text = fpath.read_text(encoding="utf-8", errors="ignore")
                             if not pattern.search(text):
                                 continue
-                            rel_file = str(fpath.relative_to(projects_root))
+                            rel_file = fpath.relative_to(projects_root).as_posix()
                             project = _infer_project_name(fpath, projects_root, proj_cache)
                             for line_no, content in enumerate(text.splitlines(), 1):
                                 if not pattern.search(content):
@@ -685,116 +702,159 @@ def refresh_usages(conn: sqlite3.Connection, config: Config | None = None) -> in
 # CLI subcommands
 # ---------------------------------------------------------------------------
 
+def item_path(config: Config, row: sqlite3.Row | dict) -> Path:
+    return Path(row["abs_path"]) if row["abs_path"] else config.data_root / row["rel_path"]
+
+
+def _index_entry(conn, config, entry, *, notes="", tags=None):
+    from .discover import volume_of
+
+    root, path = entry.root, entry.path
+    table = f"{root.kind}s"
+    if entry.files is None:
+        size, count, files = collect_files(path)
+    else:
+        files = list(entry.files)
+        size, count = 0, len(files)
+    size = size if entry.size is None else entry.size
+    category = entry.id.split("/")[0] if "/" in entry.id else ("uncategorized" if table == "datasets" else "root")
+    rel_path = path.relative_to(config.data_root).as_posix() if path.is_relative_to(config.data_root) else path.as_posix()
+    metadata_source, metadata_notes = read_meta(path, "meta.json" if table == "datasets" else ".datahub-model")
+    schema = entry.schema
+    if schema is None:
+        schema = inspect_dataset_schema(path, files) if table == "datasets" else inspect_model_schema(path, files)
+    fields = {
+        "id": entry.id, "name": path.name, "rel_path": rel_path, "abs_path": path.as_posix(),
+        "root_path": root.path.as_posix(), "root_name": root.name, "volume": volume_of(root.path).as_posix(),
+        "source_adapter": root.adapter, "status": "online", "size_bytes": size,
+        "schema_json": json.dumps(schema), "notes": notes or metadata_notes,
+        "updated_at": datetime.now(UTC).isoformat(timespec="seconds"),
+    }
+    if tags is not None:
+        fields["tags"] = json.dumps(tags)
+    if table == "datasets":
+        fields.update(category=category, file_count=count, source_url=metadata_source)
+    else:
+        fields["kind"] = category
+    assignments = ", ".join(f"{key}=excluded.{key}" for key in fields if key not in {"id", "notes", "source_url"})
+    assignments += f", notes=COALESCE(NULLIF(excluded.notes,''), {table}.notes)"
+    if table == "datasets":
+        assignments += ", source_url=COALESCE(NULLIF(excluded.source_url,''), datasets.source_url)"
+    conn.execute(
+        f"INSERT INTO {table} ({', '.join(fields)}) VALUES ({', '.join('?' for _ in fields)}) "
+        f"ON CONFLICT(id) DO UPDATE SET {assignments} WHERE {table}.status != 'archived'",
+        tuple(fields.values()),
+    )
+
+
+def _remove_item(conn, table, ident):
+    conn.execute(f"DELETE FROM {table} WHERE id=?", (ident,))
+    conn.execute("DELETE FROM usages WHERE item_type=? AND item_id=?", (table[:-1], ident))
+
+
+def _sync_roots(conn, config, roots):
+    from .discover import discover, root_online, walk
+
+    counts = Counter()
+    for root in roots:
+        table = f"{root.kind}s"
+        indexed = conn.execute(f"SELECT * FROM {table} WHERE root_path=? AND source_adapter=?",
+                               (root.path.as_posix(), root.adapter)).fetchall()
+        if not root_online(root.path) or any(
+            row["volume"] and row["volume"] != Path(root.path.anchor).as_posix()
+            and not os.path.ismount(row["volume"]) for row in indexed
+        ):
+            conn.execute(f"UPDATE {table} SET status='offline' WHERE root_path=? AND source_adapter=? AND status='online'",
+                         (root.path.as_posix(), root.adapter))
+            continue
+        by_path = {item_path(config, row): row["id"] for row in indexed if row["status"] != "archived"}
+        legacy = root.path == config.data_root / table
+        entries = walk(root, legacy=legacy, known=set(by_path)) if root.adapter == "managed" else discover(root)
+        seen = set()
+        for entry in entries:
+            ident = by_path.get(entry.path, entry.id)
+            previous = conn.execute(f"SELECT abs_path, source_adapter, root_path FROM {table} WHERE id=?", (ident,)).fetchone()
+            if previous and (previous["root_path"] != root.path.as_posix() or previous["source_adapter"] != root.adapter):
+                if previous["abs_path"] == entry.path.as_posix():
+                    continue
+                ident = f"{root.name}/{ident}"
+                other = conn.execute(f"SELECT abs_path FROM {table} WHERE id=?", (ident,)).fetchone()
+                if other and other["abs_path"] != entry.path.as_posix():
+                    from hashlib import sha256
+                    ident += "-" + sha256(entry.path.as_posix().encode()).hexdigest()[:10]
+            if ident != entry.id:
+                from dataclasses import replace
+                entry = replace(entry, id=ident)
+            _index_entry(conn, config, entry)
+            seen.add(ident)
+            counts[table] += 1
+        for row in indexed:
+            if row["id"] in seen or row["status"] == "archived":
+                continue
+            if item_path(config, row).exists():
+                conn.execute(f"UPDATE {table} SET status='offline' WHERE id=?", (row["id"],))
+            else:
+                _remove_item(conn, table, row["id"])
+    return counts
+
+
 def cmd_scan(args: argparse.Namespace) -> None:
-    now = datetime.now(UTC).isoformat(timespec="seconds")
-    seen_datasets: set[str] = set()
-    seen_models: set[str] = set()
+    from .discover import Root, accessible, cache_roots
 
     config = args.config
+    discovery_only = getattr(args, "discovery_only", False)
+    roots = [] if discovery_only else [
+        Root(path, f"{kind}s" if path == config.data_root / f"{kind}s" else path.name, "managed", kind)
+        for kind in ("dataset", "model") for path in config.roots(kind)
+    ]
+    if discovery_only or config.discovery.get("enabled", False):
+        roots.extend(cache_roots(config))
     with database(config) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        datasets_dir = config.data_root / "datasets"
-        if datasets_dir.is_dir():
-            for entry in visible_children(datasets_dir):
-                if not entry.exists():
-                    continue
-                if entry.is_file():
-                    targets = [("uncategorized", entry)]
-                elif entry.is_dir():
-                    children = visible_children(entry)
-                    if not children:
-                        continue
-                    if is_single_dataset_dir(entry, children):
-                        targets = [("uncategorized", entry)]
-                    else:
-                        targets = [(entry.name, c) for c in children if c.exists()]
-                else:
-                    continue
-
-                for category, ds_path in targets:
-                    ds_id = f"{category}/{ds_path.name}" if category != "uncategorized" else ds_path.name
-                    seen_datasets.add(ds_id)
-                    size_bytes, file_count, files = collect_files(ds_path)
-                    source_url, notes = read_meta(ds_path)
-                    schema_str = json.dumps(inspect_dataset_schema(ds_path, files))
-                    rel_path = str(ds_path.relative_to(config.data_root))
-
-                    conn.execute(
-                        """
-                        INSERT INTO datasets (id, category, name, rel_path, size_bytes, file_count, source_url, notes, schema_json, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(id) DO UPDATE SET
-                            category = excluded.category,
-                            name = excluded.name,
-                            rel_path = excluded.rel_path,
-                            size_bytes = excluded.size_bytes,
-                            file_count = excluded.file_count,
-                            source_url = COALESCE(NULLIF(excluded.source_url, ''), datasets.source_url),
-                            notes = COALESCE(NULLIF(excluded.notes, ''), datasets.notes),
-                            schema_json = excluded.schema_json,
-                            updated_at = excluded.updated_at
-                        """,
-                        (ds_id, category, ds_path.name, rel_path, size_bytes, file_count, source_url, notes, schema_str, now),
-                    )
-
-        existing_ds = {r["id"] for r in conn.execute("SELECT id FROM datasets")}
-        for stale in existing_ds - seen_datasets:
-            conn.execute("DELETE FROM datasets WHERE id = ?", (stale,))
-            conn.execute("DELETE FROM usages WHERE item_type = 'dataset' AND item_id = ?", (stale,))
-
-        models_dir = config.data_root / "models"
-        if models_dir.is_dir():
-            for entry in visible_children(models_dir):
-                if not entry.exists():
-                    continue
-                if entry.is_file():
-                    targets = [("root", entry)]
-                elif entry.is_dir():
-                    children = visible_children(entry)
-                    if not children and not (entry / ".datahub-model").is_file():
-                        continue
-                    if is_single_model_dir(entry, children):
-                        targets = [("root", entry)]
-                    else:
-                        targets = [(entry.name, c) for c in children if c.exists()]
-                else:
-                    continue
-
-                for kind, item in targets:
-                    m_id = f"{kind}/{item.name}" if kind != "root" else item.name
-                    seen_models.add(m_id)
-                    size_bytes, _, files = collect_files(item)
-                    schema_str = json.dumps(inspect_model_schema(item, files))
-                    _, notes = read_meta(item, ".datahub-model")
-                    rel_path = str(item.relative_to(config.data_root))
-
-                    conn.execute(
-                        """
-                        INSERT INTO models (id, kind, name, rel_path, size_bytes, notes, schema_json, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(id) DO UPDATE SET
-                            kind = excluded.kind,
-                            name = excluded.name,
-                            rel_path = excluded.rel_path,
-                            size_bytes = excluded.size_bytes,
-                            schema_json = excluded.schema_json,
-                            updated_at = excluded.updated_at
-                        """,
-                        (m_id, kind, item.name, rel_path, size_bytes, notes, schema_str, now),
-                    )
-
-        existing_m = {r["id"] for r in conn.execute("SELECT id FROM models")}
-        for stale in existing_m - seen_models:
-            conn.execute("DELETE FROM models WHERE id = ?", (stale,))
-            conn.execute("DELETE FROM usages WHERE item_type = 'model' AND item_id = ?", (stale,))
-
-        ref_msg = ""
-        if getattr(args, "deps", False):
-            ref_count = refresh_usages(conn, config)
-            ref_msg = f" and {ref_count} project references"
-
+        counts = _sync_roots(conn, config, roots)
+        for table in ("datasets", "models"):
+            for row in conn.execute(f"SELECT * FROM {table} WHERE source_adapter='registered' AND status!='archived'").fetchall():
+                status = "online" if accessible(item_path(config, row)) else "offline"
+                conn.execute(f"UPDATE {table} SET status=? WHERE id=?", (status, row["id"]))
+        msg = f" and {refresh_usages(conn, config)} project references" if getattr(args, "deps", False) else ""
     if not getattr(args, "quiet", False):
-        print(f"Indexed {len(seen_datasets)} datasets, {len(seen_models)} models{ref_msg} into {config.db_path}")
+        print(f"Indexed {counts['datasets']} datasets, {counts['models']} models{msg} into {config.db_path}")
+
+
+def cmd_register(args: argparse.Namespace) -> None:
+    from .discover import Entry, Root, infer_type
+
+    path = Path(args.path).expanduser().absolute()
+    if not path.exists():
+        raise ValueError(f"Path does not exist: {path}")
+    if not args.id.strip() or any(ord(char) < 32 for char in args.id):
+        raise ValueError("Provide a nonempty ID without control characters")
+    kind = args.type or infer_type(path)
+    root = Root(path.parent, path.parent.name, "registered", kind)
+    tags = sorted({tag.strip() for tag in args.tags.split(",") if tag.strip()})
+    with database(args.config) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for table in ("datasets", "models"):
+            row = conn.execute(f"SELECT abs_path, source_adapter, status FROM {table} WHERE id=?", (args.id,)).fetchone()
+            if row and (table != f"{kind}s" or row["source_adapter"] != "registered"
+                        or row["abs_path"] != path.as_posix() or row["status"] == "archived"):
+                raise ValueError(f"Catalog ID already in use: {args.id}")
+        _index_entry(conn, args.config, Entry(args.id, path, root), notes=args.notes, tags=tags)
+    print(f"Registered {args.id} at {path}")
+
+
+def cmd_unregister(args: argparse.Namespace) -> None:
+    with database(args.config) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        kind, row = _resolve_item(conn, args.id)
+        if row["source_adapter"] != "registered" or row["status"] == "archived":
+            raise ValueError("Only non-archived manually registered items can be unregistered")
+        _remove_item(conn, f"{kind}s", row["id"])
+    print(f"Unregistered {row['id']}")
+
+
+def cmd_discover(args: argparse.Namespace) -> None:
+    cmd_scan(argparse.Namespace(config=args.config, discovery_only=True))
 
 
 def _resolve_item(conn: sqlite3.Connection, item_id: str) -> tuple[str, sqlite3.Row]:
@@ -819,13 +879,13 @@ def catalog_path(table: str, item_id: str, config: Config) -> Path:
     if table not in {"datasets", "models"}:
         raise ValueError("Invalid catalog table")
     with database(config) as conn:
-        row = conn.execute(f"SELECT rel_path FROM {table} WHERE id = ?", (item_id,)).fetchone()
+        row = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (item_id,)).fetchone()
         if row is None:
-            matches = conn.execute(f"SELECT rel_path FROM {table} WHERE name = ?", (item_id,)).fetchall()
+            matches = conn.execute(f"SELECT * FROM {table} WHERE name = ?", (item_id,)).fetchall()
             if len(matches) != 1:
                 raise KeyError(f"Expected a unique catalog item for {item_id!r}")
             row = matches[0]
-    return config.data_root / row["rel_path"]
+    return item_path(config, row)
 
 
 def cmd_info(args: argparse.Namespace) -> None:
@@ -838,7 +898,7 @@ def cmd_info(args: argparse.Namespace) -> None:
         ).fetchall()
 
     schema = json.loads(row["schema_json"]) if row["schema_json"] else {}
-    abs_path = str(config.data_root / row["rel_path"])
+    abs_path = str(item_path(config, row))
 
     if args.json:
         payload: dict[str, Any] = {
@@ -848,6 +908,12 @@ def cmd_info(args: argparse.Namespace) -> None:
             "size_bytes": row["size_bytes"],
             "size": fmt_size(row["size_bytes"]),
             "notes": row["notes"],
+            "status": row["status"],
+            "root_name": row["root_name"],
+            "volume": row["volume"],
+            "source_adapter": row["source_adapter"],
+            "tags": json.loads(row["tags"] or "[]"),
+            "archive_path": row["archive_path"] or None,
             "schema": schema,
             "used_by": [{"project": u["project"], "file": u["file_path"], "line": u["line_no"]} for u in usages],
         }
@@ -857,7 +923,7 @@ def cmd_info(args: argparse.Namespace) -> None:
         print(json.dumps(payload, indent=2))
         return
 
-    print(f"{kind.upper()}: {row['id']}")
+    print(f"{kind.upper()}: {row['id']} [{row['status']}]")
     print(f"  Path:  {abs_path}")
     if kind == "dataset":
         print(f"  Size:  {fmt_size(row['size_bytes'])} ({row['file_count']} files)")
@@ -981,49 +1047,42 @@ def cmd_orphans(args: argparse.Namespace) -> None:
             print(f"  {r['id']:<40} {fmt_size(r['size_bytes']):>10}")
 
 
-def cmd_ls(args: argparse.Namespace) -> None:
-    order_map = {
-        "name": "id ASC",
-        "size": "size_bytes DESC, id ASC",
-        "updated": "updated_at DESC, id ASC",
-    }
-    order_sql = order_map[args.sort]
-
-    config = args.config
+def list_items(config: Config, *, kind="all", category=None, tag=None, status=None,
+               query=None, adapter=None, sort="name") -> list[dict]:
+    order = {"name": "id ASC", "size": "size_bytes DESC, id ASC", "updated": "updated_at DESC, id ASC"}[sort]
+    result = []
     with database(config) as conn:
-        if args.type in ("all", "datasets"):
-            query = "SELECT id, size_bytes, file_count, notes FROM datasets"
-            params: list[str] = []
-            if args.category:
-                query += " WHERE category = ?"
-                params.append(args.category)
-            query += f" ORDER BY {order_sql}"
-            rows = conn.execute(query, params).fetchall()
-            total_ds = sum(r["size_bytes"] for r in rows)
+        for table, field in (("datasets", "category"), ("models", "kind")):
+            if kind not in {"all", table, table[:-1]}:
+                continue
+            for row in conn.execute(f"SELECT * FROM {table} ORDER BY {order}"):
+                tags = json.loads(row["tags"] or "[]")
+                if category and row[field] != category or tag and tag not in tags:
+                    continue
+                if status and row["status"] != status or adapter and row["source_adapter"] != adapter:
+                    continue
+                if query and query.casefold() not in f"{row['id']} {row['notes']} {row['abs_path']} {' '.join(tags)}".casefold():
+                    continue
+                result.append({**dict(row), "type": table[:-1], "tags": tags, "path": str(item_path(config, row))})
+    return result
 
-            print(f"\nDATASETS ({len(rows)} — {fmt_size(total_ds)})")
-            print(f"{'ID':<38} {'SIZE':>10} {'FILES':>8}  NOTES")
-            print("-" * 78)
-            for r in rows:
-                note = (r["notes"] or "").replace("\n", " ")[:30]
-                print(f"{r['id']:<38} {fmt_size(r['size_bytes']):>10} {r['file_count']:>8}  {note}")
 
-        if args.type in ("all", "models"):
-            query = "SELECT id, size_bytes, notes FROM models"
-            params = []
-            if args.category:
-                query += " WHERE kind = ?"
-                params.append(args.category)
-            query += f" ORDER BY {order_sql}"
-            rows = conn.execute(query, params).fetchall()
-            total_m = sum(r["size_bytes"] for r in rows)
-
-            print(f"\nMODELS ({len(rows)} — {fmt_size(total_m)})")
-            print(f"{'ID':<38} {'SIZE':>10}  NOTES")
-            print("-" * 78)
-            for r in rows:
-                note = (r["notes"] or "").replace("\n", " ")[:36]
-                print(f"{r['id']:<38} {fmt_size(r['size_bytes']):>10}  {note}")
+def cmd_ls(args: argparse.Namespace) -> None:
+    items = list_items(args.config, kind=args.type, category=args.category, tag=args.tag,
+                       status=args.status, query=args.query, adapter=args.adapter, sort=args.sort)
+    if args.json:
+        print(json.dumps(items, indent=2))
+        return
+    for table in ("datasets", "models"):
+        if args.type not in ("all", table):
+            continue
+        rows = [row for row in items if row["type"] == table[:-1]]
+        total = sum(row["size_bytes"] for row in rows)
+        print(f"\n{table.upper()} ({len(rows)} — {fmt_size(total)})")
+        for row in rows:
+            status = f" [{row['status']}]" if row["status"] != "online" else ""
+            note = (row["notes"] or "").replace("\n", " ")[:36]
+            print(f"{row['id'] + status:<48} {fmt_size(row['size_bytes']):>10}  {note}")
 
 
 def cmd_add(args: argparse.Namespace) -> None:
@@ -1074,7 +1133,7 @@ def cmd_path(args: argparse.Namespace) -> None:
     config = args.config
     with database(config) as conn:
         _, row = _resolve_item(conn, args.id)
-    print(config.data_root / row["rel_path"])
+    print(item_path(config, row))
 
 
 def add_subcommands(sub: argparse._SubParsersAction) -> None:
@@ -1085,6 +1144,11 @@ def add_subcommands(sub: argparse._SubParsersAction) -> None:
     p_ls = sub.add_parser("ls", help="List indexed datasets and models")
     p_ls.add_argument("type", nargs="?", default="all", choices=["all", "datasets", "models"])
     p_ls.add_argument("-c", "--category", help="Filter by category (datasets) or kind (models)")
+    p_ls.add_argument("--tag")
+    p_ls.add_argument("--status", choices=["online", "offline", "archived"])
+    p_ls.add_argument("--query")
+    p_ls.add_argument("--adapter")
+    p_ls.add_argument("--json", action="store_true")
     p_ls.add_argument("--sort", default="name", choices=["name", "size", "updated"], help="Sort order")
 
     p_info = sub.add_parser("info", help="Show cached schema, metadata, and project usages for an item")
@@ -1110,7 +1174,20 @@ def add_subcommands(sub: argparse._SubParsersAction) -> None:
     p_path = sub.add_parser("path", help="Print absolute path for a dataset or model ID")
     p_path.add_argument("id", help="Catalog ID or unique name")
 
+    p_discover = sub.add_parser("discover", help="Index supported local caches in place")
+    p_register = sub.add_parser("register", help="Index an existing path without copying it")
+    p_register.add_argument("path", type=Path)
+    p_register.add_argument("--id", required=True)
+    p_register.add_argument("--type", choices=["dataset", "model"])
+    p_register.add_argument("--tags", default="")
+    p_register.add_argument("--notes", default="")
+    p_unregister = sub.add_parser("unregister", help="Remove a registration while keeping its files")
+    p_unregister.add_argument("id")
+
     handlers = {
+        "discover": cmd_discover,
+        "register": cmd_register,
+        "unregister": cmd_unregister,
         "scan": cmd_scan,
         "ls": cmd_ls,
         "info": cmd_info,
@@ -1120,7 +1197,7 @@ def add_subcommands(sub: argparse._SubParsersAction) -> None:
         "note": cmd_note,
         "path": cmd_path,
     }
-    for subparser in (p_scan, p_ls, p_info, p_used, p_orphans, p_add, p_note, p_path):
+    for subparser in (p_scan, p_ls, p_info, p_used, p_orphans, p_add, p_note, p_path, p_discover, p_register, p_unregister):
         name = subparser.prog.rsplit(" ", 1)[-1]
         subparser.set_defaults(handler=handlers[name])
         add_root_flags(subparser)

@@ -52,16 +52,43 @@ def test_evaluate_and_context():
     assert build_quant_plan(spec, device, 16384)[0].total_gb > plan[0].total_gb
 
 
-def test_windows_powershell_fallback(monkeypatch):
+def test_windows_ctypes_and_qword(monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+
     monkeypatch.setattr(hw.platform, "system", lambda: "Windows")
     monkeypatch.setattr(hw.platform, "machine", lambda: "AMD64")
+    monkeypatch.setenv("PROCESSOR_IDENTIFIER", "Demo Windows CPU")
+
+    def memory(pointer):
+        status = ctypes.cast(pointer, ctypes.POINTER(hw.MemoryStatus)).contents
+        assert status.length == ctypes.sizeof(hw.MemoryStatus)
+        status.total_physical = 32 * GIB
+        return 1
+
+    monkeypatch.setattr(hw.ctypes, "windll", SimpleNamespace(
+        kernel32=SimpleNamespace(GlobalMemoryStatusEx=memory)), raising=False)
 
     def command(*args):
         if args[0] == "powershell":
-            return str(32 * GIB) if args[-1].endswith("TotalPhysicalMemory") else "Demo Windows CPU"
+            assert "Win32_VideoController" in args[-1] and "qwMemorySize" in args[-1]
+            return '{"name":"Intel Arc","pnp":"VEN_8086","bytes":17179869184,"adapter":4294967295}'
+        assert args[0] == "nvidia-smi"
         return ""
 
     monkeypatch.setattr(hw, "_run", command)
     device = hw.detect_hardware()
     assert device.ram_gb == 32 and device.chip == "Demo Windows CPU"
-    assert device.arch == "amd64" and device.accelerator == "cpu"
+    assert device.arch == "amd64" and device.accelerator == "directml"
+    assert device.vram_gb == 16
+
+
+@pytest.mark.parametrize(("vendor", "accelerator"), [("0x1002", "rocm"), ("0x8086", "xpu")])
+def test_linux_drm(vendor, accelerator, tmp_path, monkeypatch):
+    device = tmp_path / "card1" / "device"
+    device.mkdir(parents=True)
+    (device / "vendor").write_text(vendor)
+    (device / "mem_info_vram_total").write_text(str(12 * GIB))
+    (device / "product_name").write_text("Discrete GPU")
+    monkeypatch.setattr(hw, "_run", lambda *args: "")
+    assert hw._linux_gpus(32, tmp_path) == [(12, "Discrete GPU", accelerator)]

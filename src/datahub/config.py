@@ -8,7 +8,7 @@ import re
 import shlex
 import tempfile
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -16,6 +16,20 @@ from pathlib import Path
 class Config:
     data_root: Path
     projects_root: Path | None = None
+    dataset_roots: tuple[Path, ...] = ()
+    model_roots: tuple[Path, ...] = ()
+    discovery: dict[str, bool] = field(default_factory=dict)
+    archive_root: Path | None = None
+    remotes: dict[str, dict[str, str]] = field(default_factory=dict)
+
+    @property
+    def archives(self) -> Path:
+        return self.archive_root or self.data_root / "archive"
+
+    def roots(self, kind: str) -> tuple[Path, ...]:
+        managed = self.data_root / f"{kind}s"
+        extra = self.dataset_roots if kind == "dataset" else self.model_roots
+        return tuple(dict.fromkeys((managed, *extra)))
 
     @property
     def db_path(self) -> Path:
@@ -35,23 +49,41 @@ def resolve_config(*, data_root: str | Path | None = None,
     path = config_path()
     data = data_root or os.getenv("DATA_ROOT")
     projects = projects_root or os.getenv("PROJECTS_ROOT")
-    if not data or not projects:
-        try:
-            with path.open("rb") as stream:
-                settings = tomllib.load(stream)
-        except FileNotFoundError:
-            settings = {}
-        except tomllib.TOMLDecodeError as error:
-            raise ValueError(f"Invalid configuration in {path}: {error}") from error
-        for name, override in (("data_root", data), ("projects_root", projects)):
-            if not override and name in settings and not isinstance(settings[name], str):
-                raise ValueError(f"{name} in {path} must be a path string")
-        data = data or settings.get("data_root")
-        projects = projects or settings.get("projects_root")
-    return Config(
-        Path(data or Path.home() / "data").expanduser().absolute(),
-        Path(projects).expanduser().absolute() if projects else None,
-    )
+    settings = _read_settings(path)
+    for name in ("data_root", "projects_root", "archive_root"):
+        if name in settings and not isinstance(settings[name], str):
+            raise ValueError(f"{name} in {path} must be a path string")
+
+    def absolute(value: str | Path) -> Path:
+        return Path(value).expanduser().absolute()
+
+    def roots(name: str) -> tuple[Path, ...]:
+        values = settings.get(name, [])
+        if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+            raise ValueError(f"{name} in {path} must be an array of paths")
+        return tuple(absolute(value) for value in values)
+
+    projects = projects or settings.get("projects_root")
+    archive = settings.get("archive_root")
+    discovery = settings.get("discovery", {})
+    remotes = settings.get("remotes", {})
+    if not isinstance(discovery, dict) or not all(isinstance(value, bool) for value in discovery.values()):
+        raise ValueError("[discovery] must contain boolean options")
+    if not isinstance(remotes, dict) or not all(isinstance(remote, dict) for remote in remotes.values()):
+        raise ValueError("[remotes] must contain named remote tables")
+    return Config(absolute(data or settings.get("data_root") or Path.home() / "data"),
+                  absolute(projects) if projects else None, roots("dataset_roots"), roots("model_roots"),
+                  discovery, absolute(archive) if archive else None, remotes)
+
+
+def _read_settings(path: Path) -> dict:
+    try:
+        with path.open("rb") as stream:
+            return tomllib.load(stream)
+    except FileNotFoundError:
+        return {}
+    except tomllib.TOMLDecodeError as error:
+        raise ValueError(f"Invalid configuration in {path}: {error}") from error
 
 
 def create_directories(config: Config) -> None:
@@ -65,12 +97,17 @@ def create_directories(config: Config) -> None:
 def save_config(config: Config) -> Path:
     path = config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    boundary = re.search(r"^\s*\[", text, re.MULTILINE)
+    split = boundary.start() if boundary else len(text)
+    top = re.sub(r"^\s*(?:data_root|projects_root)\s*=.*\n?", "", text[:split], flags=re.MULTILINE)
     lines = [f"data_root = {json.dumps(str(config.data_root), ensure_ascii=False)}"]
     if config.projects_root is not None:
         lines.append(f"projects_root = {json.dumps(str(config.projects_root), ensure_ascii=False)}")
+    updated = "\n".join(lines) + "\n" + top + text[split:]
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as stream:
         pending = Path(stream.name)
-        stream.write("\n".join(lines) + "\n")
+        stream.write(updated)
     try:
         pending.replace(path)
     finally:

@@ -15,6 +15,7 @@ import subprocess
 import sysconfig
 import tempfile
 import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from time import monotonic
@@ -102,6 +103,7 @@ class SearchOptions:
     source: str = "hf"
     sort: str = "downloads"
     max_gb: float | None = None
+    min_gb: float | None = None
     max_params: float | None = None  # Billions
     fits: bool = False
     ungated: bool = False
@@ -127,6 +129,13 @@ class SearchItem:
     note: str = ""
     size_tags: tuple[str, ...] = ()
     pull_ref: str = ""
+    num_rows: int | None = None
+    partial: bool = False
+    stats_resolved: bool = False
+
+    @property
+    def size_label(self) -> str:
+        return "-" if self.disk_bytes is None else catalog.fmt_size(self.disk_bytes) + ("+" if self.partial else "")
 
 
 @dataclass(frozen=True)
@@ -213,6 +222,131 @@ def _first_card_value(card, tags, key):
     return values if isinstance(values, str) else (values[0] if values else "")
 
 
+@dataclass(frozen=True)
+class DatasetStats:
+    disk_bytes: int | None = None
+    num_rows: int | None = None
+    partial: bool = False
+
+
+def normalize_scale(tag: str) -> str:
+    if not isinstance(tag, str):
+        return "-"
+    value = tag.split(":")[-1].strip().upper().replace(" ", "")
+    if match := re.fullmatch(r"N?([0-9.]+[KMBT]?)<N<([0-9.]+[KMBT]?)", value):
+        return f"{match[1]}–{match[2]}"
+    if match := re.fullmatch(r"N([<>])([0-9.]+[KMBT]?)", value):
+        return f"{match[1]} {match[2]}"
+    return "-"
+
+
+def format_rows(count: int, partial: bool = False) -> str:
+    for unit, divisor in (("T", 10**12), ("B", 10**9), ("M", 10**6), ("K", 1000)):
+        if count >= divisor:
+            number = f"{count / divisor:.1f}".removesuffix(".0") + unit
+            break
+    else:
+        number = str(count)
+    return number + ("+" if partial else "") + (" row" if count == 1 and not partial else " rows")
+
+
+def _nonnegative(value: Any) -> int | None:
+    try:
+        result = int(value)
+        return result if result >= 0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _sum_known(values: list[int | None]) -> int | None:
+    return sum(value for value in values if value is not None) if values and None not in values else None
+
+
+def card_dataset_stats(card: dict) -> DatasetStats:
+    raw = card.get("dataset_info")
+    configs = raw if isinstance(raw, list) else [raw]
+    configs = [config for config in configs if isinstance(config, dict)]
+    sizes, counts = [], []
+    for config in configs:
+        size = _nonnegative(config.get("download_size")) or _nonnegative(config.get("dataset_size"))
+        sizes.append(size if size else None)
+        splits = config.get("splits") or ()
+        splits = list(splits.values()) if isinstance(splits, dict) else splits
+        counts.append(_sum_known([_nonnegative(split.get("num_examples"))
+                                  for split in splits if isinstance(split, dict)]))
+    return DatasetStats(_sum_known(sizes), _sum_known(counts))
+
+
+def fetch_hf_dataset_stats(repo_id: str) -> DatasetStats:
+    token = _hf_token()
+    viewer = DatasetStats()
+    try:
+        payload, _ = _json("https://datasets-server.huggingface.co/size?" + urlencode({"dataset": repo_id}), token)
+        dataset = (payload.get("size") or {}).get("dataset") or {}
+        original = _nonnegative(dataset.get("num_bytes_original_files"))
+        parquet = _nonnegative(dataset.get("num_bytes_parquet_files"))
+        rows = _nonnegative(dataset.get("num_rows"))
+        viewer = DatasetStats(original or parquet or None, rows, bool(payload.get("partial")))
+        if original:
+            return viewer
+        # The converted subset can be much smaller than the repository pulled by DataHub.
+        # Prefer mainSize when the viewer provides only the converted bytes.
+        if viewer.disk_bytes is None and rows == 0:
+            viewer = replace(viewer, num_rows=None)
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    try:
+        payload, _ = _json(f"{HF}/api/datasets/{quote(repo_id, safe='/')}?expand=usedStorage&expand=mainSize", token)
+        size = _nonnegative(payload.get("mainSize")) or _nonnegative(payload.get("usedStorage"))
+        if size is not None:
+            return replace(viewer, disk_bytes=size)
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return viewer
+
+
+_DATASET_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix="datahub-datasets")
+_DATASET_STATS: dict[str, Future[DatasetStats]] = {}
+_DATASET_LOCK = threading.Lock()
+_READY = Future()
+_READY.set_result(DatasetStats())
+
+
+def dataset_stats_future(item: SearchItem) -> Future[DatasetStats]:
+    if item.source != "hf" or item.stats_resolved:
+        return _READY
+    with _DATASET_LOCK:
+        future = _DATASET_STATS.get(item.id)
+        if future is None:
+            future = _DATASET_POOL.submit(fetch_hf_dataset_stats, item.id)
+            _DATASET_STATS[item.id] = future
+        return future
+
+
+def apply_dataset_stats(item: SearchItem, stats: DatasetStats) -> SearchItem:
+    rows = item.num_rows if item.num_rows is not None else stats.num_rows
+    return replace(item, disk_bytes=item.disk_bytes if item.disk_bytes is not None else stats.disk_bytes,
+                   num_rows=rows, partial=item.partial or stats.partial,
+                   rows_bucket=format_rows(rows, stats.partial and item.num_rows is None)
+                   if rows is not None else item.rows_bucket or "-", stats_resolved=True)
+
+
+def dataset_size_matches(item: SearchItem, options: SearchOptions) -> bool:
+    if options.max_gb is None and options.min_gb is None:
+        return True
+    if item.disk_bytes is None or item.partial and options.max_gb is not None:
+        return False
+    size = item.disk_bytes / GIB
+    return ((options.max_gb is None or size <= options.max_gb) and
+            (options.min_gb is None or size >= options.min_gb))
+
+
+def resolve_dataset_page(items: list[SearchItem], options: SearchOptions) -> list[SearchItem]:
+    pending = [(item, dataset_stats_future(item)) for item in items]
+    return [result for item, future in pending if dataset_size_matches(
+        result := apply_dataset_stats(item, future.result()), options)]
+
+
 def _hf_page(kind, options, hw, context, cursor, page_size):
     models = kind == "models"
     fields = ("safetensors", "tags", "pipeline_tag", "downloads", "likes", "gated") if models else (
@@ -261,9 +395,13 @@ def _hf_page(kind, options, hw, context, cursor, page_size):
                 items.append(item)
         else:
             card = row.get("cardData") or {}
+            stats = card_dataset_stats(card)
+            scale = format_rows(stats.num_rows) if stats.num_rows is not None else normalize_scale(
+                _first_card_value(card, tags, "size_categories"))
             items.append(SearchItem("hf", ident, _first_card_value(card, tags, "task_categories"),
-                                    downloads=downloads, likes=likes, gated=gated,
-                                    rows_bucket=_first_card_value(card, tags, "size_categories")))
+                                    disk_bytes=stats.disk_bytes, downloads=downloads, likes=likes, gated=gated,
+                                    rows_bucket=scale, num_rows=stats.num_rows,
+                                    stats_resolved=stats.disk_bytes is not None and stats.num_rows is not None))
     return items, _next_link(link, endpoint)
 
 
@@ -413,7 +551,7 @@ def _openml_page(options, cursor, page_size):
         columns = metrics.get("NumberOfFeatures")
         items.append(SearchItem("openml", f"openml:{row['did']}",
                                 f"tabular ({columns} cols)" if columns else "tabular",
-                                rows_bucket=f"{count:,} rows" if count else "",
+                                rows_bucket=format_rows(count) if count is not None else "-", num_rows=count,
                                 name=row.get("name", "")))
     return items, str(offset + len(rows)) if len(rows) >= page_size else None
 

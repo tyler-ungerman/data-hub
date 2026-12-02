@@ -129,3 +129,56 @@ def test_keyboard_search_selection_and_pull_progress(tmp_path, monkeypatch):
                 finish.set()
 
     asyncio.run(exercise())
+
+
+def test_dataset_sizes_enrich_after_page_and_local_preview(tmp_path, monkeypatch):
+    from argparse import Namespace
+    from threading import Event
+
+    from datahub import catalog, preview
+    from datahub.tui import PreviewModal
+
+    config = Config(tmp_path / "home")
+    file = tmp_path / "train.csv"
+    file.write_text("label,x\na,1\nb,\nc,3\n", encoding="utf-8")
+    catalog.cmd_register(Namespace(config=config, path=file, id="previewable", type="dataset", notes="", tags=""))
+    monkeypatch.setattr(preview, "_duckdb", lambda: None)
+    fetch_started, release = Event(), Event()
+    monkeypatch.setattr(providers, "_DATASET_STATS", {})
+
+    def fake_search(kind, *args, **kwargs):
+        return providers.SearchPage([providers.SearchItem("hf", "test/future", rows_bucket="10K–100K")]
+                                    if kind == "datasets" else [], None)
+
+    def stats(ident):
+        fetch_started.set()
+        if not release.wait(5):
+            return providers.DatasetStats()
+        return providers.DatasetStats(1024, 187213)
+
+    monkeypatch.setattr(providers, "search", fake_search)
+    monkeypatch.setattr(providers, "fetch_hf_dataset_stats", stats)
+
+    async def exercise():
+        app = DataHubApp(config=config)
+        async with app.run_test(size=(120, 35)) as pilot:
+            try:
+                await pilot.press("2")
+                assert await asyncio.to_thread(fetch_started.wait, 3)
+                table = app.query_one("#d-table", DataTable)
+                assert table.get_cell("hf:test/future", "size") == "-"
+                release.set()
+                await app.workers.wait_for_complete()
+                assert table.get_cell("hf:test/future", "size") == "1.0 KB"
+                assert table.get_cell("hf:test/future", "scale") == "187.2K rows"
+                assert "187.2K rows" in str(app.query_one("#d-inspector", Static).render())
+                await pilot.press("3", "enter")
+                await pilot.pause()
+                await app.workers.wait_for_complete()
+                assert isinstance(app.screen, PreviewModal)
+                assert app.screen.query_one("#preview-table", DataTable).row_count == 3
+                assert "33.3% null" in str(app.screen.query_one("#preview-summary", Static).render())
+            finally:
+                release.set()
+
+    asyncio.run(exercise())

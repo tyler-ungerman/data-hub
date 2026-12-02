@@ -4,7 +4,7 @@ DataHub is a terminal tool for finding models and datasets, estimating which mod
 
 ## Install
 
-Once the package is published on PyPI, install it with either tool manager or try it without a persistent installation.
+Install DataHub CLI from PyPI. Use `dhub` if Acryl Data’s `acryl-datahub` package already provides a `datahub` command on your PATH.
 
 ```sh
 uv tool install datahub-cli
@@ -12,9 +12,9 @@ uvx datahub-cli
 pip install datahub-cli
 ```
 
-To install from a checkout before the first release, run `uv tool install .` in that directory. DataHub requires Python 3.11 or newer. The installed commands are `datahub` and `dhub`.
+DataHub requires Python 3.11 or newer. `uv tool install` makes both `dhub` and `datahub` available from any terminal without activating an environment.
 
-Optional extras add Parquet and ONNX inspection or the Kaggle CLI. For example, use `pip install 'datahub-cli[parquet,onnx]'` or `uv tool install 'datahub-cli[kaggle]'`.
+Optional extras include `parquet` and `onnx` for schema inspection, `kaggle` for Kaggle transfers, `duckdb` for SQL and Parquet previews, and `zstandard` for compressed archives. Install several with `uv tool install 'datahub-cli[duckdb,zstandard]'`, or use `datahub-cli[all]`.
 
 ## Quickstart
 
@@ -44,7 +44,8 @@ Use `--one-page` for a JSON page with a `next_cursor`, then pass it to `--cursor
 | `Enter` in a search field | Search and focus results |
 | `Esc` | Close a dialog or return focus to results |
 | `m` | Load another page |
-| `p` or Enter on a result | Open the pull dialog |
+| `p` or Enter on a remote result | Open the pull dialog |
+| Enter on a local item | Preview a dataset or open the model launch dialog |
 | `c`, `v` | Mark a model and compare marked models |
 | `x` | Open the seven-tier quantization plan |
 | `q` | Quit |
@@ -70,6 +71,110 @@ datahub scan --deps
 ```
 
 `init` creates the standard directories and database and prints optional shell settings for `DATA_ROOT`, `HF_HOME`, `TORCH_HOME`, and `OLLAMA_MODELS`. Catalog commands also initialize a missing database on first use. Set a project root before running a dependency scan.
+
+### Storage roots, cache adapters, and remotes
+
+Scan configured roots recursively, or register an existing file or folder in place. The managed `datasets/` and `models/` under `data_root` remain the default locations for new downloads. Existing SQLite catalogs migrate on first open.
+
+```toml
+data_root = "~/data"
+projects_root = "~/work"
+dataset_roots = ["/mnt/bulk/datasets", "~/research/data"]
+model_roots = ["/mnt/bulk/models"]
+archive_root = "/mnt/cold/datahub"
+
+[discovery]
+enabled = true
+hf_cache = true
+ollama = true
+lmstudio = true
+llamacpp = true
+torch = true
+kagglehub = true
+
+[remotes.gpu-box]
+type = "ssh"
+target = "user@ubuntu-box:/mnt/data"
+
+[remotes.r2]
+type = "s3"
+target = "s3://my-bucket/datahub"
+endpoint_url = "https://example.r2.cloudflarestorage.com"
+
+[remotes.modal-vol]
+type = "modal"
+target = "my-training-volume:/data"
+```
+
+`[discovery].enabled` adds cache discovery to `scan`. `dhub discover` explicitly indexes enabled cache adapters without modifying their files. Switch individual adapters off with their boolean options. Hugging Face and Ollama cache locations follow `HF_HOME` and `OLLAMA_MODELS` when set. Missing roots appear as `[offline]` while their cached schemas and metadata remain searchable.
+
+```sh
+dhub sd --use-case vision -n 10
+dhub sd --min-gb 0.1 --max-gb 4 -n 10
+dhub discover
+dhub register ./existing-data --id research/examples --type dataset --tags training
+dhub ls datasets --tag training
+dhub ls --status offline
+dhub ls --adapter ollama
+dhub unregister research/examples
+```
+
+Hugging Face dataset sizes use card metadata, the Dataset Viewer, and Hub metadata. Exact row counts take precedence over size buckets. A `+` marks partial data and an upper size limit excludes unresolved or partial sizes.
+
+### Preview, query, and launch
+
+```sh
+dhub peek research/examples --rows 5
+dhub peek research/examples --file train.csv --json
+dhub query research/examples 'SELECT count(*) FROM data'
+dhub run models/example.gguf --dry-run
+dhub serve models/example.gguf --ctx-size 4096 --dry-run
+```
+
+Preview statistics describe the sampled rows. With DuckDB installed, a local dataset’s preview also accepts a read-only SQL query. `data` refers to the primary file. Other supported files are available by normalized filename stem with numeric suffixes if names collide. Model launch uses a local Ollama, llama.cpp, or MLX-LM executable. For GGUF, the generated context size and GPU offload are estimates.
+
+### Verify, archive, and transfer
+
+```sh
+dhub verify research/examples
+dhub verify research/examples --update
+dhub dedup --json
+dhub archive research/examples
+dhub restore research/examples
+dhub remotes
+dhub push research/examples gpu-box --dry-run
+dhub pull-remote research/examples gpu-box --destination ./restored-data
+```
+
+The first verification records a SHA-256 baseline. Later checks report missing or changed files. Deduplication reports candidates and space savings. An archive verifies its compressed contents and then removes the original files, retaining the indexed schema. Referenced items and third-party caches cannot be archived. Archive compression uses zstd when available and gzip otherwise.
+
+Remote transfers use rsync over SSH, the AWS CLI or a configured `rclone_remote` for S3, or the Modal CLI. A push uploads a content manifest. A pull stages the files and verifies that manifest before putting them at the requested destination.
+
+### MCP clients
+
+`dhub mcp` runs the built-in read-only stdio server. It exposes catalog listing and details, hardware detection, model and dataset search, and dataset previews.
+
+For **Claude Code**, put this in the project’s `.mcp.json`. For **Cursor**, use the same JSON in `.cursor/mcp.json` or `~/.cursor/mcp.json`.
+
+```json
+{
+  "mcpServers": {
+    "datahub": {"command": "dhub", "args": ["mcp"]}
+  }
+}
+```
+
+For **Codex**, add this to `~/.codex/config.toml`.
+
+```toml
+[mcp_servers.datahub]
+command = "dhub"
+args = ["mcp"]
+startup_timeout_sec = 10
+tool_timeout_sec = 90
+```
+
+If the client launches with a different PATH, use the absolute path to the `dhub` executable.
 
 ## Python API
 
