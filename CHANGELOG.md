@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1
+
+- Interactive launches offer **Update now** or **Skip** when PyPI has a newer compatible release. Press Enter to skip.
+- Update through the existing installer. Set `DHUB_NO_UPDATE_CHECK=1` to disable checks. Scripts and the MCP server run without prompts.
+
 ## 0.4.0
 
 - Introduce Dhub across the terminal UI, CLI, MCP display name, and documentation.

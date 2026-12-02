@@ -19,6 +19,8 @@ For a global command, run `uv tool install datahub-cli` and then `dhub`. You can
 
 ![Dhub walkthrough showing hardware-aware model search, a quantization plan, and a local SQL preview](https://raw.githubusercontent.com/tyler-ungerman/dhub/main/docs/assets/demo.gif)
 
+Interactive TUI launches offer **Update now** or **Skip** when PyPI has a newer compatible release. Set `DHUB_NO_UPDATE_CHECK=1` to disable the check.
+
 ## Common workflows
 
 | Goal | Start here |

@@ -20,7 +20,7 @@ In [PyPI publishing settings](https://pypi.org/manage/project/datahub-cli/settin
 
 A GitHub repository rename changes the identity PyPI checks, including when GitHub redirects the old URL. [PyPI Trusted Publishing troubleshooting](https://docs.pypi.org/trusted-publishers/troubleshooting/).
 
-Build and test the release commit, verify CI has passed, and run the [Publish to PyPI workflow](https://github.com/tyler-ungerman/dhub/actions/workflows/publish.yml) manually to check publishing authorization without uploading. After the check passes, publish a GitHub Release from that commit with the corresponding version tag. The `Publish to PyPI` workflow builds and tests both artifacts before publishing. Verify the result by running `uvx --from datahub-cli==0.4.0 dhub --version`.
+Build and test the release commit, verify CI has passed, and run the [Publish to PyPI workflow](https://github.com/tyler-ungerman/dhub/actions/workflows/publish.yml) manually to check publishing authorization without uploading. After the check passes, publish a GitHub Release from that commit with the corresponding version tag. The `Publish to PyPI` workflow builds and tests both artifacts before publishing. Verify the result by running `uvx --from datahub-cli==0.4.1 dhub --version`.
 
 If the release event fails to start the workflow, run **Publish to PyPI** manually on `main` and enter the published tag in `release_tag`. Leaving it blank runs the authorization check.
 

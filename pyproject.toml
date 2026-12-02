@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "datahub-cli"
-version = "0.4.0"
+version = "0.4.1"
 description = "Dhub. Hardware-aware infrastructure for machine learning."
 readme = "README.md"
 license = "MIT"
@@ -25,6 +25,7 @@ requires-python = ">=3.11"
 dependencies = [
     "textual>=1.0.0",
     "huggingface_hub>=0.25.0",
+    "packaging>=23",
     "rich>=13.3.3",
     "tomlkit>=0.13",
     "tqdm>=4.42.1",

@@ -217,10 +217,11 @@ wheels = [
 
 [[package]]
 name = "datahub-cli"
-version = "0.4.0"
+version = "0.4.1"
 source = { editable = "." }
 dependencies = [
     { name = "huggingface-hub" },
+    { name = "packaging" },
     { name = "rich" },
     { name = "textual" },
     { name = "tomlkit" },
@@ -267,6 +268,7 @@ requires-dist = [
     { name = "kaggle", marker = "extra == 'kaggle'", specifier = ">=1.6.0" },
     { name = "onnxruntime", marker = "extra == 'all'", specifier = ">=1.18.0" },
     { name = "onnxruntime", marker = "extra == 'onnx'", specifier = ">=1.18.0" },
+    { name = "packaging", specifier = ">=23" },
     { name = "pyarrow", marker = "extra == 'all'", specifier = ">=15.0.0" },
     { name = "pyarrow", marker = "extra == 'parquet'", specifier = ">=15.0.0" },
     { name = "rich", specifier = ">=13.3.3" },

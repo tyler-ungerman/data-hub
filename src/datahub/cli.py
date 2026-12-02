@@ -450,6 +450,12 @@ def main(argv: list[str] | None = None) -> None:
         if args.handler not in (_hw, _search, _mcp):
             args.config = resolve_config(data_root=getattr(args, "data_root", None),
                                          projects_root=getattr(args, "projects_root", None))
+        if args.handler is _tui:
+            from .update import maybe_update
+
+            result = maybe_update(__version__, sys.argv[1:] if argv is None else argv)
+            if result is not None:
+                sys.exit(result)
         args.handler(args)
     except KeyboardInterrupt:
         sys.exit(130)
