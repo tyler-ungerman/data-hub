@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import shlex
@@ -21,6 +20,8 @@ class Config:
     discovery: dict[str, bool] = field(default_factory=dict)
     archive_root: Path | None = None
     remotes: dict[str, dict[str, str]] = field(default_factory=dict)
+    theme: str = "midnight"
+    catalog_file: Path | None = None
 
     @property
     def archives(self) -> Path:
@@ -33,7 +34,7 @@ class Config:
 
     @property
     def db_path(self) -> Path:
-        return self.data_root / "catalog.db"
+        return self.catalog_file or self.data_root / "catalog.db"
 
 
 def config_path() -> Path:
@@ -71,9 +72,12 @@ def resolve_config(*, data_root: str | Path | None = None,
         raise ValueError("[discovery] must contain boolean options")
     if not isinstance(remotes, dict) or not all(isinstance(remote, dict) for remote in remotes.values()):
         raise ValueError("[remotes] must contain named remote tables")
+    ui = settings.get("ui", {})
+    if not isinstance(ui, dict) or not isinstance(ui.get("theme", "midnight"), str):
+        raise ValueError("[ui] theme must be a string")  # noqa: TRY004 - invalid config values are reported by the CLI.
     return Config(absolute(data or settings.get("data_root") or Path.home() / "data"),
                   absolute(projects) if projects else None, roots("dataset_roots"), roots("model_roots"),
-                  discovery, absolute(archive) if archive else None, remotes)
+                  discovery, absolute(archive) if archive else None, remotes, ui.get("theme", "midnight"))
 
 
 def _read_settings(path: Path) -> dict:
@@ -94,25 +98,47 @@ def create_directories(config: Config) -> None:
         (root / name).mkdir(parents=True, exist_ok=True)
 
 
-def save_config(config: Config) -> Path:
+def save_preferences(updates: dict, *, section: str | None = None) -> Path:
+    """Update named preferences while preserving other TOML and comments."""
+    import tomlkit
+
     path = config_path()
+    try:
+        original = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        original = ""
+    try:
+        document = tomlkit.parse(original)
+        if section is not None and section not in document:
+            document[section] = tomlkit.table()
+        destination = document[section] if section is not None else document
+        for key, value in updates.items():
+            if value is None:
+                destination.pop(key, None)
+            else:
+                destination[key] = value
+        updated = tomlkit.dumps(document)
+        tomllib.loads(updated)
+    except (ValueError, TypeError, tomlkit.exceptions.TOMLKitError) as error:
+        raise ValueError(f"Cannot update configuration in {path}: {error}") from error
+    if updated == original:
+        return path
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = path.read_text(encoding="utf-8") if path.exists() else ""
-    boundary = re.search(r"^\s*\[", text, re.MULTILINE)
-    split = boundary.start() if boundary else len(text)
-    top = re.sub(r"^\s*(?:data_root|projects_root)\s*=.*\n?", "", text[:split], flags=re.MULTILINE)
-    lines = [f"data_root = {json.dumps(str(config.data_root), ensure_ascii=False)}"]
-    if config.projects_root is not None:
-        lines.append(f"projects_root = {json.dumps(str(config.projects_root), ensure_ascii=False)}")
-    updated = "\n".join(lines) + "\n" + top + text[split:]
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as stream:
         pending = Path(stream.name)
         stream.write(updated)
     try:
+        if path.exists() and path.read_text(encoding="utf-8") != original:
+            raise ValueError(f"Configuration changed while saving {path}. Try again.")
         pending.replace(path)
     finally:
         pending.unlink(missing_ok=True)
     return path
+
+
+def save_config(config: Config) -> Path:
+    return save_preferences({"data_root": str(config.data_root),
+                             "projects_root": str(config.projects_root) if config.projects_root else None})
 
 
 def shell_exports(config: Config) -> list[str]:

@@ -86,6 +86,7 @@ DATASET_USE_CASES: dict[str, dict[str, Any]] = {
     "tabular": {"filters": ["modality:tabular"], "search": ""},
     "cybersecurity": {"filters": [], "search": "cybersecurity"},
     "llm": {"filters": ["task_categories:text-generation"], "search": ""},
+    "nlp": {"filters": ["modality:text"], "search": ""},
     "code": {"filters": ["task_categories:text-generation"], "search": "code"},
     "qa": {"filters": ["task_categories:question-answering"], "search": ""},
     "ner": {"filters": ["task_categories:token-classification"], "search": ""},
@@ -142,6 +143,8 @@ class SearchItem:
     num_rows: int | None = None
     partial: bool = False
     stats_resolved: bool = False
+    columns: int | None = None
+    license: str = ""
 
     @property
     def size_label(self) -> str:
@@ -389,6 +392,8 @@ def _hf_page(kind, options, hw, context, cursor, page_size):
     else:
         if options.size:
             filters.append(DATASET_SIZE_MAP.get(options.size, f"size_categories:{options.size}"))
+        if options.format:
+            filters.append(f"format:{options.format}")
         for key in ("modality", "license"):
             if value := getattr(options, key):
                 filters.append(f"{key}:{value}")
@@ -415,12 +420,18 @@ def _hf_page(kind, options, hw, context, cursor, page_size):
         else:
             card = row.get("cardData") or {}
             stats = card_dataset_stats(card)
+            raw = card.get("dataset_info")
+            configs = raw if isinstance(raw, list) else [raw]
+            layouts = [config.get("features") for config in configs if isinstance(config, dict)]
+            counts = {len(features) for features in layouts if isinstance(features, (list, dict)) and features}
             scale = format_rows(stats.num_rows) if stats.num_rows is not None else normalize_scale(
                 _first_card_value(card, tags, "size_categories"))
             items.append(SearchItem("hf", ident, _first_card_value(card, tags, "task_categories"),
                                     disk_bytes=stats.disk_bytes, downloads=downloads, likes=likes, gated=gated,
                                     rows_bucket=scale, num_rows=stats.num_rows,
-                                    stats_resolved=stats.disk_bytes is not None and stats.num_rows is not None))
+                                    stats_resolved=stats.disk_bytes is not None and stats.num_rows is not None,
+                                    columns=next(iter(counts)) if len(counts) == 1 else None,
+                                    license=_first_card_value(card, tags, "license")))
     return items, _next_link(link, endpoint)
 
 
@@ -571,7 +582,7 @@ def _openml_page(options, cursor, page_size):
         items.append(SearchItem("openml", f"openml:{row['did']}",
                                 f"tabular ({columns} cols)" if columns else "tabular",
                                 rows_bucket=format_rows(count) if count is not None else "-", num_rows=count,
-                                name=row.get("name", "")))
+                                name=row.get("name", ""), columns=columns))
     return items, str(offset + len(rows)) if len(rows) >= page_size else None
 
 
@@ -678,14 +689,80 @@ def gguf_folder(item: SearchItem, bundle: gguf.GGUFBundle) -> str:
     return f"{slug}-{bundle.quant.lower()}"
 
 
-def hf_model_info(repo_id: str, revision: str) -> dict:
+def _hf_model_endpoint(repo_id: str) -> str:
     if not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)?", repo_id, re.ASCII) or any(
         part in {".", ".."} for part in repo_id.split("/")
     ):
         raise ValueError(f"Invalid Hugging Face model ID: {repo_id!r}")
-    url = f"{HF}/api/models/{quote(repo_id, safe='/')}/revision/{quote(revision, safe='')}?blobs=true"
+    return f"{HF}/api/models/{quote(repo_id, safe='/')}"
+
+
+def hf_model_info(repo_id: str, revision: str) -> dict:
+    url = f"{_hf_model_endpoint(repo_id)}/revision/{quote(revision, safe='')}?blobs=true"
     data, _ = _json(url, _hf_token())
     return data
+
+
+@dataclass(frozen=True)
+class HubFile:
+    path: str
+    size_bytes: int | None
+    format: str
+    is_checkpoint: bool
+
+
+@dataclass(frozen=True)
+class HubFiles:
+    repo_id: str
+    revision: str
+    commit: str
+    files: tuple[HubFile, ...]
+
+
+@dataclass(frozen=True)
+class HubRevision:
+    ref: str
+    kind: str
+    title: str = ""
+    date: str = ""
+
+
+def hf_model_files(repo_id: str, revision: str = "main", *, info: dict | None = None) -> HubFiles:
+    from .discover import MODEL_FORMATS
+
+    data = hf_model_info(repo_id, revision) if info is None else info
+    files = []
+    for entry in data.get("siblings") or ():
+        if not isinstance(name := entry.get("rfilename"), str) or not name:
+            continue
+        size = _nonnegative(entry.get("size"))
+        if size is None:
+            size = _nonnegative((entry.get("lfs") or {}).get("size"))
+        ext = Path(name).suffix.casefold()
+        checkpoint = ext in MODEL_FORMATS and not (ext == ".gguf" and gguf.is_projector(name))
+        files.append(HubFile(name, size, "Projector" if ext == ".gguf" and not checkpoint
+                             else ext.lstrip(".").upper() or "—", checkpoint))
+    return HubFiles(repo_id, revision, data.get("sha") or revision,
+                    tuple(sorted(files, key=lambda file: (not file.is_checkpoint, file.path.casefold()))))
+
+
+def hf_model_revisions(repo_id: str, revision: str = "main") -> list[HubRevision]:
+    url = _hf_model_endpoint(repo_id)
+    token = _hf_token()
+    refs, _ = _json(f"{url}/refs", token)
+    commits, _ = _json(f"{url}/commits/{quote(revision, safe='')}", token)
+    branches = [HubRevision(row["name"], "Branch") for row in refs.get("branches", ())]
+    tags = [HubRevision(row["ref"], "Tag", row["name"]) for row in refs.get("tags", ())]
+    recent = [HubRevision(row["id"], "Commit", row.get("title", ""), row.get("date", "")[:10])
+              for row in commits[:30]]
+    return [*branches, *tags, *recent]
+
+
+def hub_file_folder(item: SearchItem, filename: str, revision: str) -> str:
+    path = Path(filename)
+    label = re.sub(r"[^a-z0-9._-]+", "-", (path.parent.name or path.stem).casefold()).strip(".-")
+    suffix = sha256(f"{revision}:{filename}".encode()).hexdigest()[:8]
+    return "-".join(part for part in (default_folder(item)[:100], label[:48], suffix) if part)
 
 
 def _gguf_selection(item: SearchItem, repo: str, revision: str, hardware: HardwareProfile,
@@ -841,6 +918,25 @@ def _download_hf(kind: str, repo: str, target: Path, allow: list[str] | None, re
         raise ValueError("No repository files matched the download selection")
 
 
+def _download_hf_model_file(repo: str, name: str, revision: str, stage: Path,
+                            progress: ProgressCallback | None, native_progress: bool) -> None:
+    destination = stage / gguf.relative_file(name)
+    token = _hf_token()
+    try:
+        from huggingface_hub import hf_hub_download
+    except ImportError:
+        url = f"{HF}/{quote(repo)}/resolve/{quote(revision, safe='')}/{quote(name)}"
+        _resume_hf_file(url, destination, token, progress)
+    else:
+        kwargs = {"tqdm_class": _hub_progress_class(progress)} if progress and not native_progress else {}
+        try:
+            hf_hub_download(repo_id=repo, filename=name, revision=revision, local_dir=stage, token=token, **kwargs)
+        except Exception as error:
+            raise ValueError(f"Hugging Face download failed for {repo}/{name}: {error}") from error
+    if not destination.is_file():
+        raise ValueError(f"Download did not produce the requested file: {name}")
+
+
 def _resume_hf_file(url: str, path: Path, token: str | None,
                     progress: ProgressCallback | None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -926,12 +1022,24 @@ def pull(kind: str, item: SearchItem, name: str | None, *, category: str = "", n
          config: Config | None = None, progress: ProgressCallback | None = None,
          native_progress: bool = False, hardware: HardwareProfile | None = None, context: int = 8192,
          quant: str | None = None, with_mmproj: bool = True,
-         selection: tuple[gguf.GGUFRepo, gguf.GGUFBundle] | None = None) -> Path:
+         selection: tuple[gguf.GGUFRepo, gguf.GGUFBundle] | None = None,
+         filename: str | None = None) -> Path:
     """Stage a download beside its destination, then index the completed item."""
     if item.source not in SOURCES[kind]:
         raise ValueError("Source does not support this item type")
     ident = item.pull_ref or item.id.removeprefix(f"{item.source}:")
-    if kind == "models" and item.source == "hf":
+    if filename is not None:
+        if kind != "models" or item.source != "hf" or quant or allow or selection:
+            raise ValueError("--file requires a Hugging Face model and cannot be combined with --quant or --allow")
+        gguf.relative_file(filename)
+        if filename.casefold().endswith(".gguf"):
+            raise ValueError("Select GGUF files through --quant so all shards are included")
+        listing = hf_model_files(ident, revision)
+        if not any(file.path == filename for file in listing.files):
+            raise ValueError(f"File {filename!r} is absent from {ident}@{revision}. Use --list-files.")
+        revision = listing.commit
+        name = name or hub_file_folder(item, filename, revision)
+    elif kind == "models" and item.source == "hf":
         if selection is None:
             selection = _gguf_selection(item, ident, revision, hardware or detect_hardware(),
                                         context, quant, with_mmproj, allow)
@@ -978,6 +1086,8 @@ def pull(kind: str, item: SearchItem, name: str | None, *, category: str = "", n
                         progress(PullProgress(f"{reason} {bundle.quant} ({size}, {bundle.fit.verdict}{speed})",
                                               stage="preparing"))
                     _download_gguf(gguf_repo, bundle, raw, with_mmproj, progress, native_progress)
+                elif filename is not None:
+                    _download_hf_model_file(ident, filename, revision, raw, progress, native_progress)
                 else:
                     _download_hf(kind, ident, raw, allow, revision, progress, native_progress)
                 source_url = f"{HF}/{'datasets/' if kind == 'datasets' else ''}{quote(ident)}"

@@ -80,7 +80,7 @@ def is_ignored(name: str) -> bool:
 
 def get_db(config: Config | None = None) -> sqlite3.Connection:
     config = config or resolve_config()
-    if not config.db_path.is_file():
+    if not config.db_path.is_file() and config.catalog_file is None:
         create_directories(config)
     conn = sqlite3.connect(config.db_path, timeout=30)
     conn.row_factory = sqlite3.Row

@@ -3,11 +3,18 @@ import io
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
+import pytest
 from textual.widgets import DataTable, Select, Static
 
-from datahub import providers
+from datahub import discover, mcp_install, providers
 from datahub.config import Config
 from datahub.tui import DataHubApp
+
+
+@pytest.fixture(autouse=True)
+def isolate_local_integrations(monkeypatch):
+    monkeypatch.setattr(discover, "cache_roots", lambda *args, **kwargs: [])
+    monkeypatch.setattr(mcp_install, "user_client_status", list)
 
 
 def test_ollama_tui_fetches_next_page_and_surfaces_http_errors(tmp_path, monkeypatch):
@@ -23,7 +30,7 @@ def test_ollama_tui_fetches_next_page_and_surfaces_http_errors(tmp_path, monkeyp
             raise HTTPError(request.full_url, 503, "Unavailable", {}, None)
         cards = "".join(
             f'<a href="/library/demo-{index}"><h2>Model {index}</h2></a>'
-            for index in range(12)
+            for index in range(60)
         )
         return io.BytesIO((cards + '<li hx-get="/search?page=2" hx-trigger="revealed"></li>').encode())
 
@@ -46,11 +53,11 @@ def test_ollama_tui_fetches_next_page_and_surfaces_http_errors(tmp_path, monkeyp
             await pilot.pause(0.55)
             await app.workers.wait_for_complete()
             table = app.query_one("#m-table", DataTable)
-            assert table.row_count == 12
-            table.move_cursor(row=8)
+            assert table.row_count == 60
+            table.move_cursor(row=52)
             await pilot.pause()
             await app.workers.wait_for_complete()
-            assert table.row_count == 13 and requests == ["1", "2"]
+            assert table.row_count == 61 and requests == ["1", "2"]
             table.focus()
             await pilot.press("m")
             await pilot.pause()
@@ -166,11 +173,11 @@ def test_dataset_sizes_enrich_after_page_and_local_preview(tmp_path, monkeypatch
                 await pilot.press("2")
                 assert await asyncio.to_thread(fetch_started.wait, 3)
                 table = app.query_one("#d-table", DataTable)
-                assert table.get_cell("hf:test/future", "size") == "-"
+                assert str(table.get_cell("hf:test/future", "size")) == "-"
                 release.set()
                 await app.workers.wait_for_complete()
-                assert table.get_cell("hf:test/future", "size") == "1.0 KB"
-                assert table.get_cell("hf:test/future", "scale") == "187.2K rows"
+                assert str(table.get_cell("hf:test/future", "size")) == "1.0 KB"
+                assert str(table.get_cell("hf:test/future", "scale")) == "187.2K rows"
                 assert "187.2K rows" in str(app.query_one("#d-inspector", Static).render())
                 await pilot.press("3", "enter")
                 await pilot.pause()
@@ -210,7 +217,8 @@ def test_footer_scopes_model_actions_and_guides_comparison(tmp_path, monkeypatch
             def footer_keys():
                 return {widget.key: widget for widget in app.query_one(Footer).query("FooterKey")}
 
-            assert {"c", "v", "x", "p", "m"} <= footer_keys().keys()
+            assert {"c", "v", "x", "p"} <= footer_keys().keys()
+            assert "m" not in footer_keys()
             await pilot.press("v")
             assert "Mark at least two models" in str(app.query_one("#status-bar", Static).render())
             await pilot.press("c", "down", "c")
@@ -220,7 +228,7 @@ def test_footer_scopes_model_actions_and_guides_comparison(tmp_path, monkeypatch
             await app.workers.wait_for_complete()
             await pilot.pause()
             assert {"c", "v", "x"}.isdisjoint(footer_keys())
-            assert {"p", "m"} <= footer_keys().keys()
+            assert "p" in footer_keys() and "m" not in footer_keys()
             await pilot.press("v", "x", "c")
             assert len(app.screen_stack) == 1 and len(app.marked) == 2
 
@@ -253,17 +261,18 @@ def test_arrow_keys_switch_tabs_and_preserve_editing(tmp_path, monkeypatch):
         app = DataHubApp(config=config)
         async with app.run_test(size=(120, 35)) as pilot:
             tabs = app.query_one(TabbedContent)
-            for key, tab, table in (
-                ("left", "tab-models", "m"),
-                ("right", "tab-datasets", "d"),
-                ("right", "tab-local", "l"),
-                ("right", "tab-local", "l"),
-                ("left", "tab-datasets", "d"),
-                ("left", "tab-models", "m"),
+            for key, tab, control in (
+                ("left", "tab-models", "#m-table"),
+                ("right", "tab-datasets", "#d-table"),
+                ("right", "tab-local", "#l-table"),
+                ("right", "tab-setup", "#setup-theme"),
+                ("left", "tab-local", "#l-table"),
+                ("left", "tab-datasets", "#d-table"),
+                ("left", "tab-models", "#m-table"),
             ):
                 await pilot.press(key)
                 assert tabs.active == tab
-                assert app.query_one(f"#{table}-table", DataTable).has_focus
+                assert app.query_one(control).has_focus
 
             await pilot.press("/", "a", "b", "left", "z", "right")
             query = app.query_one("#m-query", Input)
@@ -284,5 +293,93 @@ def test_arrow_keys_switch_tabs_and_preserve_editing(tmp_path, monkeypatch):
             await pilot.press("left", "right")
             assert isinstance(app.screen, PreviewModal)
             assert tabs.active == "tab-datasets"
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("kind", ["models", "datasets"])
+def test_initial_viewport_chains_pages_and_scroll_loads_more(tmp_path, monkeypatch, kind):
+    from datahub.scoring import ModelSpec, score_model
+
+    requests = []
+
+    def search(result_kind, options, hw, context, *, cursor=None, page_size=0):
+        if result_kind != kind:
+            return providers.SearchPage([], None)
+        page = int(cursor or 0)
+        requests.append((page, page_size))
+        first = 20 * page
+        if kind == "models":
+            specs = [ModelSpec(f"test/model-{number:03d}", 3_000_000_000) for number in range(first, first + 20)]
+            items = [providers.SearchItem("hf", spec.id, model=spec, fit=score_model(spec, hw, context)) for spec in specs]
+        else:
+            items = [providers.SearchItem("hf", f"test/dataset-{number:03d}", stats_resolved=True)
+                     for number in range(first, first + 20)]
+        return providers.SearchPage(items, str(page + 1) if page < 3 else None)
+
+    monkeypatch.setattr(providers, "search", search)
+
+    async def exercise():
+        app = DataHubApp(config=Config(tmp_path))
+        async with app.run_test(size=(125, 35)) as pilot:
+            if kind == "datasets":
+                await pilot.press("2")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            prefix = "m" if kind == "models" else "d"
+            table = app.query_one(f"#{prefix}-table", DataTable)
+            assert table.row_count == 60 and requests == [(0, 60), (1, 60), (2, 60)]
+            assert not app.query(f"#{prefix}-more-btn")
+            assert table.region.bottom == table.parent.region.bottom == app.query_one("#status-line").region.y
+            original_row = table.cursor_row
+            table.scroll_end(animate=False)
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            assert table.cursor_row == original_row
+            assert table.row_count == 80 and requests[-1] == (3, 60)
+
+    asyncio.run(exercise())
+
+
+def test_quick_filters_and_plain_language_inspector(tmp_path, monkeypatch):
+    from datahub.scoring import ModelSpec, QuantTier
+
+    seen = []
+    fit = QuantTier("Q4_K_M", 6, 9.0, 38.0, 93, "FAST", {}, 87)
+
+    def search(kind, options, *args, **kwargs):
+        seen.append((kind, options))
+        if kind == "models":
+            spec = ModelSpec("test/model-7B", 7_000_000_000)
+            result = providers.SearchItem("hf", spec.id, model=spec, fit=fit)
+        else:
+            result = providers.SearchItem("hf", "test/data", disk_bytes=147_954_176, num_rows=284807, columns=31,
+                                          rows_bucket="284.8K rows", license="mit", stats_resolved=True)
+        return providers.SearchPage([result], None)
+
+    monkeypatch.setattr(providers, "search", search)
+
+    async def exercise():
+        app = DataHubApp(memory="24G", config=Config(tmp_path))
+        async with app.run_test(size=(130, 39)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.click("#m-chip-code")
+            await app.workers.wait_for_complete()
+            assert seen[-1][1].use_case == "code"
+            model = str(app.query_one("#m-inspector", Static).render())
+            assert "Runs fast" in model and "38 tok/s" in model and "safe RAM" in model and "█" in model
+            await pilot.click("#m-chip-gguf")
+            await app.workers.wait_for_complete()
+            assert seen[-1][1].format == "gguf"
+            await pilot.press("2")
+            await app.workers.wait_for_complete()
+            await pilot.click("#d-chip-parquet")
+            await app.workers.wait_for_complete()
+            assert seen[-1][1].format == "parquet"
+            dataset = str(app.query_one("#d-inspector", Static).render())
+            assert "284,807 rows" in dataset and "31 columns" in dataset and "mit" in dataset
+            await pilot.resize_terminal(95, 39)
+            await pilot.pause()
+            assert "task" not in {col.value for col in app.query_one("#d-table", DataTable).columns}
 
     asyncio.run(exercise())

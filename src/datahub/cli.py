@@ -116,6 +116,9 @@ def _pull(args: argparse.Namespace) -> None:
     quant = getattr(args, "quant", None)
     with_mmproj = getattr(args, "with_mmproj", True)
     list_quants = getattr(args, "list_quants", False)
+    list_files = getattr(args, "list_files", False)
+    list_revisions = getattr(args, "list_revisions", False)
+    filename = getattr(args, "filename", None)
     hw = None
     if args.kind == "models" and source == "hf":
         from . import gguf
@@ -126,6 +129,9 @@ def _pull(args: argparse.Namespace) -> None:
         if suffix and quant and suffix.casefold() != quant.casefold():
             raise ValueError("The repo suffix and --quant specify different variants")
         quant = quant or suffix or None
+        if list_files or list_revisions:
+            _list_model_repository(ident, args.revision, args.json, list_revisions)
+            return
         hw = detect_hardware(args.memory)
         if list_quants:
             plan = gguf.resolve_gguf_bundles(ident, hw, args.max_context, revision=args.revision, with_mmproj=with_mmproj)
@@ -147,10 +153,10 @@ def _pull(args: argparse.Namespace) -> None:
                 if not plan.bundles:
                     print("No complete GGUF bundles found.")
             return
-    elif list_quants:
-        raise ValueError("--list-quants requires a Hugging Face model")
+    elif list_quants or list_files or list_revisions:
+        raise ValueError("Repository listings require a Hugging Face model")
     if getattr(args, "json", False):
-        raise ValueError("--json requires --list-quants")
+        raise ValueError("--json requires --list-quants, --list-files, or --list-revisions")
     item = SearchItem(source, ident)
     console = Console(stderr=True)
     bar = Progress(
@@ -195,10 +201,30 @@ def _pull(args: argparse.Namespace) -> None:
                               category=getattr(args, "category", ""), notes=args.notes,
                               allow=args.allow, revision=args.revision, config=args.config,
                               progress=display, native_progress=terminal, hardware=hw, context=args.max_context,
-                              quant=quant, with_mmproj=with_mmproj)
+                              quant=quant, with_mmproj=with_mmproj, filename=filename)
     finally:
         bar.stop()
     print(f"Downloaded and indexed {path}")
+
+
+def _list_model_repository(ident: str, revision: str, output_json: bool, revisions: bool) -> None:
+    if revisions:
+        history = providers.hf_model_revisions(ident, revision)
+        if output_json:
+            print(json.dumps([asdict(entry) for entry in history], indent=2))
+        else:
+            for entry in history:
+                print(f"{entry.kind:<7} {entry.ref}  {entry.date}  {entry.title}".rstrip())
+        return
+    result = providers.hf_model_files(ident, revision)
+    if output_json:
+        print(json.dumps(asdict(result), indent=2))
+        return
+    print(f"{ident}  {revision} ({result.commit})")
+    print(f"{'Size':>10}  {'Format':<12} File")
+    for file in result.files:
+        size = catalog.fmt_size(file.size_bytes) if file.size_bytes is not None else "—"
+        print(f"{size:>10}  {file.format:<12} {file.path}")
 
 
 def _tui(args: argparse.Namespace) -> None:
@@ -386,6 +412,7 @@ def main(argv: list[str] | None = None) -> None:
             search.add_argument("--size", default="", help=", ".join(providers.DATASET_SIZE_MAP))
             search.add_argument("--modality", default="")
             search.add_argument("--license", default="")
+            search.add_argument("--format", default="", help="Hugging Face dataset format, e.g. parquet")
 
     for kind, name, alias in (("models", "model", "pm"), ("datasets", "dataset", "pd")):
         aliases = [alias, "pull"] if kind == "models" else [alias]
@@ -401,8 +428,12 @@ def main(argv: list[str] | None = None) -> None:
             pull.add_argument("-c", "--category", required=True)
         else:
             pull.add_argument("--quant", help="Select a Hugging Face GGUF quant or its primary file")
-            pull.add_argument("--list-quants", action="store_true", help="List GGUF bundles without downloading")
-            pull.add_argument("--json", action="store_true", help="Output --list-quants as JSON")
+            modes = pull.add_mutually_exclusive_group()
+            modes.add_argument("--list-quants", action="store_true", help="List GGUF bundles without downloading")
+            modes.add_argument("--list-files", action="store_true", help="List Hugging Face files at the selected revision")
+            modes.add_argument("--list-revisions", action="store_true", help="List branches, tags, and recent Hub commits")
+            modes.add_argument("--file", dest="filename", help="Download one exact path from a Hugging Face repo")
+            pull.add_argument("--json", action="store_true", help="Output repository listings as JSON")
             projector = pull.add_mutually_exclusive_group()
             projector.add_argument("--with-mmproj", action="store_true", default=True, help="Include the vision projector if available")
             projector.add_argument("--no-mmproj", action="store_false", dest="with_mmproj", help="Skip the vision projector")

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.1
+
+- Fill the viewport with at least 60 search results when available. Model and dataset pages load automatically while scrolling.
+- Redesign the TUI with six themes, hardware and catalog telemetry, quick-filter chips, responsive tables, and beginner-friendly inspectors.
+- Add a Setup tab for themes, storage, cache discovery, and one-click MCP installation. First launch discovers existing caches using a temporary catalog.
+- Configure and detect MCP servers in OpenCode 2.x while retaining support for older configurations.
+- Add quick help and clipboard shortcuts for pull commands, dataset loaders, and model launch commands.
+
+- Browse Hugging Face checkpoint paths, sizes, and Git revisions from model search, and pull an exact checkpoint at its resolved commit.
+
 ## 0.3.0
 
 - Resolve Hugging Face GGUF repositories into downloadable quantizations, including complete shard sets and optional vision projectors. Choose a quant in the TUI or use `dhub pull --list-quants` and `--quant`.

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "datahub-cli"
-version = "0.3.0"
+version = "0.3.1"
 description = "Local data catalog and hardware-aware model discovery"
 readme = "README.md"
 license = "MIT"
@@ -23,9 +23,10 @@ classifiers = [
 ]
 requires-python = ">=3.11"
 dependencies = [
-    "textual>=0.80.0",
+    "textual>=1.0.0",
     "huggingface_hub>=0.25.0",
     "rich>=13.3.3",
+    "tomlkit>=0.13",
     "tqdm>=4.42.1",
 ]
 

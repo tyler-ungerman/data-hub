@@ -301,3 +301,42 @@ def test_module_mcp_still_serves_stdio(tmp_path, serve):
     reply = json.loads(run.stdout)
     assert reply["result"]["protocolVersion"] == "2025-11-25"
     assert reply["result"]["serverInfo"]["name"] == "datahub-cli"
+
+
+def test_opencode_v2_preserves_existing_jsonc(tmp_path, monkeypatch):
+    cfg = tmp_path / "opencode.jsonc"
+    cfg.write_text('''{
+  "mcp": {
+    "timeout": 5000,
+    "servers": {
+      // Keep my other server
+      "other": {"type": "local", "command": ["other"]},
+    },
+  },
+}
+''', encoding="utf-8")
+    adapter = mcp.ClientAdapter("opencode", "opencode", "mcp", (cfg,), ())
+    monkeypatch.setattr(mcp.shutil, "which", lambda binary: None)
+    command = ["/bin/dhub", "mcp"]
+    result = mcp.modify_client(adapter, tmp_path, "user", "datahub", command)
+    assert result.setting == "mcp.servers.datahub" and result.configured
+    saved = cfg.read_text(encoding="utf-8")
+    assert "// Keep my other server" in saved
+    config = mcp.Document.read(cfg, adapter).parsed["mcp"]
+    assert config["timeout"] == 5000
+    assert config["servers"]["datahub"] == {"type": "local", "command": command, "disabled": False}
+    assert mcp.inspect_client(adapter, "user", "datahub").command == command
+    assert mcp.modify_client(adapter, tmp_path, "user", "datahub", [], removing=True).action == "removed"
+    assert set(mcp.Document.read(cfg, adapter).parsed["mcp"]["servers"]) == {"other"}
+
+
+def test_opencode_v2_from_detected_version(tmp_path, monkeypatch):
+    cfg = tmp_path / "opencode.json"
+    executable = str(tmp_path / "opencode")
+    adapter = mcp.ClientAdapter("opencode", "opencode", "mcp", (cfg,), ())
+    monkeypatch.setattr(mcp.shutil, "which", lambda binary: executable)
+    monkeypatch.setattr(mcp.subprocess, "run",
+                        lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, stdout="opencode v2.4.1"))
+    result = mcp.modify_client(adapter, tmp_path, "user", "datahub", ["/bin/dhub", "mcp"])
+    assert result.configured
+    assert "datahub" in json.loads(cfg.read_text(encoding="utf-8"))["mcp"]["servers"]

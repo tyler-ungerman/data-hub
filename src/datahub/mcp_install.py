@@ -14,8 +14,10 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from functools import lru_cache
 from itertools import pairwise
 from pathlib import Path
 
@@ -40,9 +42,10 @@ class ClientAdapter:
             or project and any(path.exists() for path in self.project_paths)
         )
 
-    def entry(self, command: list[str]) -> dict:
+    def entry(self, command: list[str], *, section: str | None = None) -> dict:
         if self.key == "opencode":
-            return {"type": "local", "command": command, "enabled": True}
+            activation = {"disabled": False} if section == "mcp.servers" else {"enabled": True}
+            return {"type": "local", "command": command, **activation}
         result = {"command": command[0], "args": command[1:]}
         if self.key == "grok":
             result["enabled"] = True
@@ -192,15 +195,19 @@ def _format_json(value, indent: int = 0) -> str:
 
 def _jsonc_patch(text: str, section: str, name: str, entry: dict | None) -> str:
     clean = _jsonc(text)
-    root = _spaces(clean, 0)
-    sections = _members(clean, root)
-    if section in sections:
-        start = sections[section].value
+    start = _spaces(clean, 0)
+    members = _members(clean, start)
+    depth = 0
+    path = section.split(".")
+    while depth < len(path) and path[depth] in members:
+        start = members[path[depth]].value
         members = _members(clean, start)
-        key = name
-        value = entry
-    else:
-        start, members, key, value = root, sections, section, {name: entry}
+        depth += 1
+    key, value = name, entry
+    if depth < len(path):
+        key, value = path[depth], {name: entry}
+        for component in reversed(path[depth + 1:]):
+            value = {component: value}
     if member := members.get(key):
         if entry is not None:
             indent = member.start - (text.rfind("\n", 0, member.start) + 1)
@@ -219,7 +226,7 @@ def _jsonc_patch(text: str, section: str, name: str, entry: dict | None) -> str:
         return text[:member.start] + text[end:]
     if entry is None:
         return text
-    indent = 2 if start == root else 4
+    indent = 2 * (depth + 1)
     field = " " * indent + json.dumps(key) + ": " + _format_json(value, indent)
     tail = text[start + 1:]
     if not tail.startswith(("\n", "\r")):
@@ -378,12 +385,12 @@ class Document:
     def update(self, section: str, name: str, entry: dict | None) -> str:
         if self.path.suffix.lower() == ".toml":
             return patch_toml(self.text, section, name, entry)
-        items = dict(self.parsed.get(section, {}))
+        expected = deepcopy(self.parsed)
+        items = _section_entries(expected, section, create=True)
         if entry is None:
             items.pop(name, None)
         else:
             items[name] = entry
-        expected = {**self.parsed, section: items}
         if self.jsonc:
             result = _jsonc_patch(self.text, section, name, entry)
             if _load_json(_jsonc(result)) != expected:
@@ -473,6 +480,34 @@ def _result(adapter: ClientAdapter, scope: str) -> Result:
     return Result(adapter.key, adapter.detected(), False, scope, str(path) if path is not None else None)
 
 
+def _section_entries(parsed: dict, section: str, *, create: bool = False) -> dict:
+    for key in section.split("."):
+        parsed = parsed.setdefault(key, {}) if create else parsed.get(key, {})
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{section} must be an object")  # noqa: TRY004 - invalid config values are reported by the CLI.
+    return parsed
+
+
+@lru_cache(maxsize=8)
+def _opencode_uses_nested_config(binary: str) -> bool:
+    try:
+        result = subprocess.run([binary, "--version"], capture_output=True, text=True, check=True, timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    match = re.search(r"(?:^|\s)v?(\d+)\.", result.stdout)
+    return bool(match and int(match[1]) >= 2)
+
+
+def _client_section(adapter: ClientAdapter, document: Document) -> str:
+    if adapter.key == "opencode" and document.path.suffix.lower() != ".toml":
+        servers = document.parsed.get("mcp", {}).get("servers")
+        if isinstance(servers, dict) and "type" not in servers:
+            return "mcp.servers"
+        if (binary := shutil.which("opencode")) and _opencode_uses_nested_config(binary):
+            return "mcp.servers"
+    return adapter.section
+
+
 def inspect_client(adapter: ClientAdapter, scope: str, name: str) -> Result:
     result = _result(adapter, scope)
     if result.path is None:
@@ -480,9 +515,9 @@ def inspect_client(adapter: ClientAdapter, scope: str, name: str) -> Result:
         return result
     try:
         document = Document.read(Path(result.path), adapter)
-        servers = document.parsed.get(adapter.section, {})
-        result.configured = name in servers
-        result.command = _entry_command(servers.get(name))
+        entry = _section_entries(document.parsed, _client_section(adapter, document)).get(name)
+        result.configured = isinstance(entry, dict) and entry.get("disabled") is not True and entry.get("enabled") is not False
+        result.command = _entry_command(entry)
     except (OSError, ValueError) as error:
         result.action, result.error = "error", f"Cannot read config: {error}"
     return result
@@ -493,7 +528,8 @@ def _matches(current, desired: dict) -> bool:
         return False
     if current.get("enabled") is False:
         return False
-    return all(current.get(key) == value for key, value in desired.items() if key not in {"command", "args"})
+    return all(current.get(key, False if key == "disabled" else None) == value
+               for key, value in desired.items() if key not in {"command", "args"})
 
 
 def _native_command(adapter: ClientAdapter, scope: str, name: str, command: list[str], *,
@@ -554,21 +590,22 @@ def modify_client(adapter: ClientAdapter, project: Path, scope: str, name: str, 
         result.error = f"{adapter.key} supports user scope only"
         return result
     path = Path(result.path)
-    result.setting = f"{adapter.section}.{name}"
     try:
         document = Document.read(path, adapter)
-        servers = document.parsed.get(adapter.section, {})
+        section = _client_section(adapter, document)
+        result.setting = f"{section}.{name}"
+        servers = _section_entries(document.parsed, section)
         current = servers.get(name)
         result.configured = name in servers
         result.command = _entry_command(current)
-        desired = None if removing else adapter.entry(command)
+        desired = None if removing else adapter.entry(command, section=section)
         if removing and not result.configured:
             result.action = "absent"
             return result
         if desired is not None and _matches(current, desired):
             result.action = "unchanged"
             return result
-        content = document.update(adapter.section, name, desired)
+        content = document.update(section, name, desired)
         result.native_command = _native_command(adapter, scope, name, command, removing=removing, document=document)
         result.entry = desired
         if dry_run:
@@ -643,12 +680,30 @@ def _copy(text: str) -> None:
     raise ValueError("Unable to copy the JSON to the clipboard" if installed else "No supported clipboard tool found")
 
 
+def copy_text(text: str) -> None:
+    _copy(text)
+
+
+def server_snippet(name: str = "datahub", *, use_uvx: bool = False) -> str:
+    command = server_command(use_uvx)
+    return _format_json({"mcpServers": {name: {"command": command[0], "args": command[1:]}}}) + "\n"
+
+
+def user_client_status() -> list[Result]:
+    return [inspect_client(adapter, "user", "datahub") for adapter in clients(_project_root())]
+
+
+def install_detected(*, use_uvx: bool = False) -> list[Result]:
+    project = _project_root()
+    command = server_command(use_uvx)
+    return [modify_client(adapter, project, "user", "datahub", command)
+            for adapter in clients(project) if adapter.detected()]
+
+
 def configure(args: argparse.Namespace) -> None:
     name = args.name
     if args.mcp_command == "json":
-        command = server_command(args.use_uvx)
-        snippet = {"mcpServers": {name: {"command": command[0], "args": command[1:]}}}
-        text = _format_json(snippet) + "\n"
+        text = server_snippet(name, use_uvx=args.use_uvx)
         print(text, end="")
         if args.copy:
             _copy(text)

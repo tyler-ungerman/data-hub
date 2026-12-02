@@ -1,92 +1,116 @@
 # DataHub CLI
 
-DataHub is a terminal tool for finding models and datasets, estimating which models fit your hardware, and tracking local data. It indexes local files in SQLite, caches schemas, and can find project references to catalog items.
+A hardware-aware terminal UI, local catalog, and MCP server for ML models, GGUF bundles, and datasets.
 
-## Install
+[![PyPI version](https://img.shields.io/pypi/v/datahub-cli)](https://pypi.org/project/datahub-cli/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB)](https://pypi.org/project/datahub-cli/)
+[![CI](https://img.shields.io/github/actions/workflow/status/tyler-ungerman/data-hub/ci.yml?branch=main&label=CI)](https://github.com/tyler-ungerman/data-hub/actions/workflows/ci.yml)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-Install DataHub CLI from PyPI. Use `dhub` if Acryl Data’s `acryl-datahub` package already provides a `datahub` command on your PATH.
+<!-- Add recordings here once the files exist.
+![DataHub terminal demo](docs/assets/demo.gif)
+![Model search and hardware fit](docs/assets/tui-models.png)
+![Coding agent calling DataHub MCP](docs/assets/mcp-demo.png)
+-->
 
-```sh
-uv tool install datahub-cli
+## Try in 5 seconds
+
+```bash
 uvx datahub-cli
-pip install datahub-cli
+# or install globally:
+uv tool install datahub-cli
 ```
 
-DataHub requires Python 3.11 or newer. `uv tool install` makes both `dhub` and `datahub` available from any terminal without activating an environment.
+Open `dhub` after installing. The first launch discovers models and datasets in existing caches in the background. Press **4** for Setup or **?** for shortcuts. Use `pip install datahub-cli` if you manage tools with pip. Requires Python 3.11+. The `dhub` alias avoids collisions with Acryl Data’s `datahub` command.
 
-Optional extras include `parquet` and `onnx` for schema inspection, `kaggle` for Kaggle transfers, `duckdb` for SQL and Parquet previews, and `zstandard` for compressed archives. Install several with `uv tool install 'datahub-cli[duckdb,zstandard]'`, or use `datahub-cli[all]`.
+## What you can do
 
-## Quickstart
+### Find models and datasets
 
-```sh
-datahub init
-datahub
-datahub sm
-datahub sm "qwen" --source ollama --fits -n 10
-datahub sd --use-case finance -n 5
-datahub scan
-datahub ls
-datahub info category/dataset-name --json
+Search Hugging Face and Ollama for models, and Hugging Face, OpenML, and Kaggle for datasets. Compare estimated RAM, tokens per second, quantization, and context on your hardware. Search with quick filters in the TUI or use `dhub sm` and `dhub sd` from the shell.
+
+### Pull and run GGUF bundles
+
+```bash
+dhub pull bartowski/Qwen2.5-Coder-7B-Instruct-GGUF --list-quants
+dhub pull bartowski/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M
+dhub serve weights/qwen2.5-coder-7b-instruct-q4_k_m --dry-run
 ```
 
-Use an ID from `datahub ls` with `datahub info` or `datahub path`. For model estimates on another memory budget, run `datahub --memory 16G --max-context 4096 sm --fits`. Estimates depend on the runtime and architecture. A quantization plan describes possible configurations. A pull downloads the provider's published artifact.
+Press **p** to choose a quantization in the TUI. A GGUF pull includes every shard and the preferred vision projector where available. Use `--no-mmproj` to skip it. `run` and `serve` use a local inference runtime and can be previewed with `--dry-run`. llama.cpp serving defaults to `127.0.0.1:8080`. Use `export-ollama` to import local GGUF weights into Ollama.
 
-Ollama search uses the public model catalog without credentials. The selected size and pull tag appear in the TUI inspector and JSON results. DataHub estimates Ollama model sizes at Q4 and embeddings at FP16 when the catalog does not report weights or quantization. Ollama downloads need the `ollama` executable and its local service. Ollama manages the weights, and DataHub records a reference. Setting `OLLAMADB_API_KEY` enables an API fallback if the public search fails. Hugging Face can use `HF_TOKEN` or an existing login for gated downloads. Kaggle needs its CLI and credentials.
+For Hugging Face repositories with multiple checkpoints, press **f** to see individual filenames, sizes, and Git revisions. The shell equivalents are `dhub pull <repo> --list-files` and `dhub pull <repo> --list-revisions`. Use `--file path/to/checkpoint.onnx --revision <commit>` for one exact file.
 
-Use `--one-page` for a JSON page with a `next_cursor`, then pass it to `--cursor` with the same filters. `--sort newest` orders Ollama results by recency.
+### Catalog the files you already have
 
-Search Hugging Face by keyword, exact repo ID, or repo URL. For example, `dhub sm openpilot --source hf` can find ONNX repositories that don't report enough metadata to estimate runtime memory. Leave the TUI's **Fits** filter off when looking for those models.
+`dhub discover` indexes supported caches, including Hugging Face, Ollama, LM Studio, llama.cpp, PyTorch Hub, and KaggleHub. `dhub register` adds another model or dataset in place. Offline drives retain their catalog entries and cached schemas. Use `peek` or SQL to inspect tabular data, `dedup` to report duplicate content, and `verify` to check a SHA-256 baseline.
+
+### Wire coding agents with MCP
+
+```bash
+dhub mcp install --all
+dhub mcp status
+```
+
+You can also wire clients from **4 → Setup**. Supported clients include Claude Code, Codex, Grok, OpenCode, Gemini CLI, Cursor, Windsurf, Claude Desktop, and VS Code. `dhub mcp` runs the read-only stdio server with tools for catalog lookup, discovery search, hardware, and dataset preview. Use `dhub mcp json --copy` to copy a configuration for another client. See `dhub mcp install --help` for project scope and dry runs.
+
+## How it compares
+
+The table describes documented workflows. A dash means the upstream docs do not describe the listed capability.
+
+| Capability | DataHub CLI | [llmfit](https://github.com/AlexsJones/llmfit) | [llmserve](https://github.com/AlexsJones/llmserve) | [llama-panel](https://github.com/AlexsJones/llama-panel) | [Sympozium](https://github.com/sympozium-ai/sympozium) |
+| --- | --- | --- | --- | --- | --- |
+| Hardware fit scoring | Memory, speed, quality, context | Memory, speed, quality, context | — | — | — |
+| Quant-aware GGUF + `mmproj` pulls | Fit-ranked quants, shards, projectors | Quant-aware downloads | Projector pairing for local weights | Quant picker, shards, projectors | — |
+| Dataset discovery & SQL preview | Search, samples, DuckDB SQL | — | — | — | — |
+| Cross-cache dedup & offline drives | Content hashes, offline catalog | — | Local model cache discovery | Shared HF cache | — |
+| Direct serving | Local inference backends | Local serving and benchmarks | Multiple local backends | Manages llama-server instances | Agent endpoints in Kubernetes |
+| Local coding-agent MCP without Kubernetes | Stdio and client setup | — | — | OpenCode inference integration | Kubernetes-native MCP |
+| Cross-platform terminal | macOS, Linux, Windows | macOS, Linux, Windows | macOS and Linux documented | macOS desktop | CLI for Kubernetes |
+
+## Command reference
+
+| Workflow | Commands |
+| --- | --- |
+| Search models or datasets | `dhub sm qwen --fits`, `dhub sd --use-case finance` |
+| Compare simulated hardware | `dhub --memory 16G --max-context 4096 sm --fits` |
+| Pull a dataset | `dhub pull-dataset owner/dataset --category tabular` |
+| Organize local storage | `dhub init`, `dhub scan`, `dhub discover`, `dhub register PATH --id ID` |
+| Inspect the catalog | `dhub ls`, `dhub info ID --json`, `dhub path ID` |
+| Sample or query data | `dhub peek ID --rows 5`, `dhub query ID 'SELECT count(*) FROM data'` |
+| Find dependencies and duplicates | `dhub used --refresh`, `dhub orphans`, `dhub dedup`, `dhub verify ID` |
+| Move or preserve data | `dhub archive ID`, `dhub restore ID`, `dhub push`, `dhub pull-remote` |
+| Launch or serve a model | `dhub run ID`, `dhub serve ID --dry-run` |
+| Manage MCP clients | `dhub mcp install`, `dhub mcp status`, `dhub mcp uninstall` |
+
+Install `datahub-cli[duckdb]` for SQL and Parquet previews. Other optional extras are `parquet`, `onnx`, `kaggle`, `zstandard`, and `all`. Ollama and Kaggle downloads require their CLIs. Gated Hugging Face downloads can use `HF_TOKEN` or your existing Hub login.
+
+## Keyboard shortcuts
 
 | Key | Action |
 | --- | --- |
-| ← / → or `1`, `2`, `3` | Switch between Models, Datasets, and Local Catalog |
-| `Shift` + ← / → | Scroll a results table horizontally |
-| `/` | Focus the active tab’s search or filter input |
-| ↑ / ↓ | Move between results or options in an open dropdown |
-| `Tab` / `Shift+Tab` | Move between controls |
-| `Enter` in a search field | Search and focus results |
-| `Esc` | Close a dialog or return focus to results |
-| `m` | Load another page on Models or Datasets |
-| `p` or Enter on a remote result | Open the pull dialog |
-| Enter on a local item | Preview a dataset or open the model launch dialog |
-| `c` / `v` | On Models, mark or unmark results and compare two or more marked models |
-| `x` | On Models, see how seven quantization options affect memory use and fit |
-| `q` | Quit |
+| `1`–`4`, ← / → | Models, Datasets, Local, Setup |
+| `/`, ↑ / ↓, Tab | Search, move through rows, move between controls |
+| `p`, Enter | Pull a remote result, preview a local dataset, or launch a local model |
+| `f` | Browse files and revisions for a Hugging Face model |
+| `c`, `v`, `x` | Mark models, compare marked models, open a quant plan |
+| `y`, `i` | Copy a loader or command, verify selected local item |
+| `,`, `?`, Esc, `q` | Open Setup, help, close a dialog, quit |
 
-On the Models tab, press `c` on up to six results to add them to a comparison. The `Cmp` column shows `[*]` for marked models. Press `v` to see their specs side by side. Marks last for the current TUI session.
-
-Press Enter on a result to open its pull dialog. Use the arrow keys in the category dropdown and Tab to edit the fields. Enter on a text field submits the pull.
-
-Both the CLI pull commands and the TUI show download and indexing status. Size, speed, and ETA appear when the provider exposes transfer totals. Downloads with unknown totals show activity until the provider reports completion.
+Scrolling near the bottom loads more results automatically. `m` requests the next page from the keyboard. Use Shift + ← / → to scroll wide tables horizontally.
 
 ## Configuration
 
-DataHub resolves each path from its CLI flag, environment variable, TOML setting, then default.
-
-| Path | Flag | Environment | TOML | Default |
-| --- | --- | --- | --- | --- |
-| Data and catalog | `--data-root` | `DATA_ROOT` | `data_root` | `~/data` |
-| Project scan root | `--projects-root` | `PROJECTS_ROOT` | `projects_root` | Disabled |
-
-The config file lives at `~/.config/datahub/config.toml`, under `$XDG_CONFIG_HOME/datahub` if set, or under `%APPDATA%\datahub` on Windows. Values can use `~` for the home directory.
-
-```sh
-datahub init --data-root ~/data --projects-root ~/work --save-config
-datahub scan --deps
-```
-
-`init` creates the standard directories and database and prints optional shell settings for `DATA_ROOT`, `HF_HOME`, `TORCH_HOME`, and `OLLAMA_MODELS`. Catalog commands also initialize a missing database on first use. Set a project root before running a dependency scan.
-
-### Storage roots, cache adapters, and remotes
-
-Scan configured roots recursively, or register an existing file or folder in place. The managed `datasets/` and `models/` under `data_root` remain the default locations for new downloads. Existing SQLite catalogs migrate on first open.
+Setup lets you switch themes, add storage roots, rescan caches, and wire agents. Settings go to `~/.config/datahub/config.toml`, or the platform equivalent. The precedence for the primary and projects roots is CLI flags, environment variables, configuration file, then defaults. Use `DATA_ROOT` to override the default `~/data` and `PROJECTS_ROOT` to set the optional project scan location.
 
 ```toml
 data_root = "~/data"
-projects_root = "~/work"
-dataset_roots = ["/mnt/bulk/datasets", "~/research/data"]
-model_roots = ["/mnt/bulk/models"]
-archive_root = "/mnt/cold/datahub"
+dataset_roots = ["/mnt/research/datasets"]
+model_roots = ["/mnt/models"]
+projects_root = "~/projects"
+
+[ui]
+theme = "midnight"
 
 [discovery]
 enabled = true
@@ -99,118 +123,25 @@ kagglehub = true
 
 [remotes.gpu-box]
 type = "ssh"
-target = "user@ubuntu-box:/mnt/data"
-
-[remotes.r2]
-type = "s3"
-target = "s3://my-bucket/datahub"
-endpoint_url = "https://example.r2.cloudflarestorage.com"
-
-[remotes.modal-vol]
-type = "modal"
-target = "my-training-volume:/data"
+target = "gpu-box:/mnt/data"
 ```
 
-`[discovery].enabled` adds cache discovery to `scan`. `dhub discover` explicitly indexes enabled cache adapters without modifying their files. Switch individual adapters off with their boolean options. Hugging Face and Ollama cache locations follow `HF_HOME` and `OLLAMA_MODELS` when set. Missing roots appear as `[offline]` while their cached schemas and metadata remain searchable.
+Use a temporary cache inventory on first launch, or run `dhub init` to create a persistent managed data directory. Existing SQLite catalogs keep their paths and schema.
 
-```sh
-dhub sd --use-case vision -n 10
-dhub sd --min-gb 0.1 --max-gb 4 -n 10
-dhub discover
-dhub register ./existing-data --id research/examples --type dataset --tags training
-dhub ls datasets --tag training
-dhub ls --status offline
-dhub ls --adapter ollama
-dhub unregister research/examples
-```
-
-Hugging Face dataset sizes use card metadata, the Dataset Viewer, and Hub metadata. Exact row counts take precedence over size buckets. A `+` marks partial data and an upper size limit excludes unresolved or partial sizes.
-
-### Preview, query, and launch
-
-```sh
-dhub peek research/examples --rows 5
-dhub peek research/examples --file train.csv --json
-dhub query research/examples 'SELECT count(*) FROM data'
-dhub run models/example.gguf --dry-run
-dhub serve models/example.gguf --ctx-size 4096 --dry-run
-```
-
-Preview statistics describe the sampled rows. With DuckDB installed, a local dataset’s preview also accepts a read-only SQL query. `data` refers to the primary file. Other supported files are available by normalized filename stem with numeric suffixes if names collide. Model launch uses a local Ollama, llama.cpp, or MLX-LM executable.
-
-### Pull and run GGUF models
-
-```sh
-dhub pull bartowski/Qwen2.5-Coder-7B-Instruct-GGUF --list-quants
-dhub pull bartowski/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M
-dhub info weights/qwen2.5-coder-7b-instruct-q4_k_m --json
-dhub run weights/qwen2.5-coder-7b-instruct-q4_k_m --dry-run
-dhub serve weights/qwen2.5-coder-7b-instruct-q4_k_m --port 8080
-dhub export-ollama weights/qwen2.5-coder-7b-instruct-q4_k_m --name qwen-coder:q4 --dry-run
-```
-
-`pull`, `pull-model`, and `pm` all accept a `:QUANT` suffix or `--quant`. Without a quant, DataHub selects the highest estimated quality within the comfortable memory budget. If no variant fits, it asks you to choose explicitly. Use `--list-quants --json` for exact byte sizes, scoring details, complete shard lists, and detected vision projectors. For a simulation, add `--memory 16G --max-context 4096`.
-
-In the TUI, press **p** on a Hugging Face GGUF result to pick a quant. DataHub pulls only that quant and any required shards, includes the preferred vision projector when available, and saves a bundle manifest and SHA-256 verification baseline. Use `--no-mmproj` or clear the projector checkbox for a text-only pull. Managed files live under `models/weights/`.
-
-`run` and `serve` accept a catalog ID or a local GGUF path. They attach the projector, clamp context to the GGUF's native limit, and estimate GPU offload for llama.cpp. Serving binds to `127.0.0.1:8080` by default. Install [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/docs/install.md) for your platform and use `--dry-run` to preview the launch command.
-
-`export-ollama` imports the local weights without fetching them again from Hugging Face. Ollama manages its own blob storage. The generated Modelfile documents any linked projector. Use llama.cpp when you need that projector.
-
-### Verify, archive, and transfer
-
-```sh
-dhub verify research/examples
-dhub verify research/examples --update
-dhub dedup --json
-dhub archive research/examples
-dhub restore research/examples
-dhub remotes
-dhub push research/examples gpu-box --dry-run
-dhub pull-remote research/examples gpu-box --destination ./restored-data
-```
-
-The first verification records a SHA-256 baseline. Later checks report missing or changed files. Deduplication reports candidates and space savings. An archive verifies its compressed contents and then removes the original files, retaining the indexed schema. Referenced items and third-party caches cannot be archived. Archive compression uses zstd when available and gzip otherwise.
-
-Remote transfers use rsync over SSH, the AWS CLI or a configured `rclone_remote` for S3, or the Modal CLI. A push uploads a content manifest. A pull stages the files and verifies that manifest before putting them at the requested destination.
-
-### MCP clients
-
-Run `dhub mcp install` to find your coding clients and confirm setup in an interactive terminal. It supports Claude Code, Codex, Grok, OpenCode, Gemini CLI, Cursor, Windsurf, Claude Desktop, and VS Code.
-
-```sh
-dhub mcp install --dry-run               # Preview the commands and config changes
-dhub mcp install --all                   # Install for all detected clients without a prompt
-dhub mcp status                          # Show which clients have the server configured
-dhub mcp install codex claude-code       # Install for selected clients
-dhub mcp install cursor --scope project  # Write the repo-local config from inside the repo
-dhub mcp uninstall cursor --scope project
-dhub mcp json --copy                     # Get a standard JSON snippet for other clients
-```
-
-The default user scope uses an absolute launcher path for clients with a minimal PATH. Add `--use-uvx` to `install` or `json` to launch through `uvx --from datahub-cli dhub mcp`. Use `--name` to select a custom server name and `--json` on `status`, `install`, or `uninstall` to script the results.
-
-The installer backs up existing config files before changing them and preserves unrelated settings. Project scope requires client support and is unavailable for Windsurf and Claude Desktop. Restart or reload an open client if it does not pick up the change.
-
-`dhub mcp` and `dhub mcp serve` both run the read-only stdio server. It exposes catalog listing and details, hardware detection, model and dataset search, and dataset previews.
-
-## Python API
+### Python
 
 ```python
 from datahub import detect_hardware, evaluate_model, get_dataset_dir, get_model_path
 
-dataset = get_dataset_dir("category/dataset-name")
-checkpoint = get_model_path("weights/my-model")
-hardware = detect_hardware(memory="16G")
-fit = evaluate_model("example-7B", hardware, max_context=4096)
+dataset = get_dataset_dir("tabular/events")
+model = get_model_path("weights/my-model")
+fit = evaluate_model("example-7B", detect_hardware(), max_context=4096)
 print(fit.quant, fit.total_gb, fit.verdict)
 ```
 
-The path helpers resolve indexed IDs or unique names and raise `KeyError` if the item is missing or ambiguous. Each accepts a `data_root` override.
-
 ## Development
 
-```sh
+```bash
 uv run ruff check
 uv run pytest
 uv build

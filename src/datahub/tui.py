@@ -5,18 +5,22 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
+import shlex
 import sqlite3
 import subprocess
+import tempfile
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
+from pathlib import Path
 from typing import ClassVar
 
 from rich.text import Text
-from textual import on
+from textual import events, on
 from textual.app import App, ComposeResult, SuspendNotSupported
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.containers import Horizontal, HorizontalScroll, Vertical, VerticalScroll
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.timer import Timer
@@ -27,6 +31,7 @@ from textual.widgets import (
     Footer,
     Input,
     Label,
+    LoadingIndicator,
     ProgressBar,
     Select,
     Static,
@@ -34,26 +39,31 @@ from textual.widgets import (
     TabPane,
 )
 
-from . import catalog, gguf, preview, providers, runner
+from . import archive, catalog, gguf, mcp_install, preview, providers, runner
 from .config import Config, folder_name, resolve_config
 from .hardware import HardwareProfile, detect_hardware, parse_memory
 from .progress import PullProgress
 from .providers import SearchItem, SearchOptions
-from .scoring import QuantTier, build_quant_plan, fmt_params
+from .scoring import (
+    ModelSpec,
+    QuantTier,
+    build_quant_plan,
+    fmt_params,
+    parse_parameters,
+)
+from .setup_ui import CACHE_NAMES, SetupView
+from .themes import PALETTES, Palette
 
 
-def _fit_badge(verdict: str) -> Text:
-    styles = {
-        "FAST": "bold #22c55e",
-        "GOOD": "bold #38bdf8",
-        "OK(CPU)": "bold #38bdf8",
-        "TIGHT": "bold #eab308",
-        "SLOW(CPU)": "bold #eab308",
-        "TOO-BIG": "bold #ef4444",
-        "MAC-ONLY": "bold #ef4444",
-        "UNKNOWN": "dim",
+def _fit_badge(verdict: str, palette: Palette = PALETTES["midnight"]) -> Text:
+    labels = {
+        "FAST": ("● FAST", palette.success), "GOOD": ("◐ GOOD", palette.accent),
+        "OK(CPU)": ("◐ CPU FIT", palette.accent), "TIGHT": ("▲ TIGHT", palette.warning),
+        "SLOW(CPU)": ("▲ CPU SLOW", palette.warning), "TOO-BIG": ("✕ NO FIT", palette.error),
+        "MAC-ONLY": ("✕ MAC ONLY", palette.error),
     }
-    return Text(verdict, style=styles.get(verdict, ""))
+    label, color = labels.get(verdict, ("○ UNKNOWN", palette.muted))
+    return Text(label, style=f"bold {color}")
 
 
 def _fmt_dls(count: int) -> str:
@@ -83,6 +93,10 @@ def _number(value: float | None, places: int = 1) -> str:
     return f"{value:.{places}f}" if value is not None else "—"
 
 
+def _right(value: int | str) -> Text:
+    return Text(str(value), justify="right", no_wrap=True)
+
+
 def _disk(item: SearchItem) -> str:
     return catalog.fmt_size(item.disk_bytes) if item.disk_bytes is not None else "Unknown"
 
@@ -95,6 +109,8 @@ class PullRequest:
     allow: list[str] | None
     selection: tuple[gguf.GGUFRepo, gguf.GGUFBundle] | None = None
     with_mmproj: bool = True
+    filename: str | None = None
+    revision: str = "main"
 
 
 class PullModal(ModalScreen[PullRequest | None]):
@@ -103,25 +119,28 @@ class PullModal(ModalScreen[PullRequest | None]):
     PullModal { align: center middle; background: rgba(0, 0, 0, 0.8); }
     #modal-box {
         width: 74; max-width: 98%; height: auto; max-height: 95%;
-        background: #080808; border: heavy #8B0000; padding: 0 2;
+        background: $surface; border: heavy $hub-border; padding: 0 2;
     }
     #modal-title { text-style: bold; padding-bottom: 1; }
     #modal-actions { height: 3; align: right middle; }
     #modal-actions Button { margin-left: 1; }
-    #modal-error { color: #ff7777; height: auto; }
+    #modal-error { color: $error; height: auto; }
     """
 
     def __init__(self, kind: str, item: SearchItem, config: Config,
-                 hardware: HardwareProfile | None = None, max_context: int = 8192):
+                 hardware: HardwareProfile | None = None, max_context: int = 8192, *,
+                 filename: str | None = None, revision: str = "main"):
         super().__init__()
         self.kind = kind
         self.config = config
         self.item = item
         self.hardware = hardware
         self.max_context = max_context
-        self.gguf = kind == "models" and providers.gguf_hint(item)
+        self.gguf = filename is None and kind == "models" and providers.gguf_hint(item)
         self.repo: gguf.GGUFRepo | None = None
-        self.suggested_name = providers.default_folder(item)
+        self.filename, self.revision = filename, revision
+        self.suggested_name = (providers.hub_file_folder(item, filename, revision) if filename
+                               else providers.default_folder(item))
         self.custom_name = False
 
     def compose(self) -> ComposeResult:
@@ -133,6 +152,8 @@ class PullModal(ModalScreen[PullRequest | None]):
                 summary += f"/weights  ·  {self.item.fit.verdict}  ·  {_number(self.item.fit.total_gb)} GiB runtime"
             if self.item.pull_ref:
                 summary += f"\nOllama tag {self.item.pull_ref}"
+            if self.filename is not None:
+                summary += f"\n{self.filename}\nRevision {self.revision}"
             yield Static(Text(summary))
             if self.kind == "datasets":
                 categories = _existing_categories(self.config)
@@ -151,13 +172,13 @@ class PullModal(ModalScreen[PullRequest | None]):
             yield Input(value=self.suggested_name, id="modal-name")
             yield Label("Catalog notes")
             yield Input(id="modal-notes")
-            if self.item.source == "hf" and not self.gguf:
+            if self.item.source == "hf" and not self.gguf and self.filename is None:
                 yield Label("Allow file globs, separated by commas")
                 yield Input(placeholder="Example: *.safetensors, *.json", id="modal-allow")
             yield Static("", id="modal-error")
             with Horizontal(id="modal-actions"):
                 yield Button("Cancel [Esc]", id="btn-cancel")
-                yield Button("Download & Index", variant="error", id="btn-confirm", disabled=self.gguf)
+                yield Button("Download & Index", variant="primary", id="btn-confirm", disabled=self.gguf)
 
     def on_mount(self):
         focus_id = "#modal-cat-select" if self.kind == "datasets" else "#modal-name"
@@ -245,7 +266,7 @@ class PullModal(ModalScreen[PullRequest | None]):
                 return
             selection = (self.repo, self.repo.select(str(chosen)))
             with_mmproj = self.query_one("#modal-mmproj", Checkbox).value
-        elif self.item.source == "hf":
+        elif self.item.source == "hf" and self.filename is None:
             patterns = self.query_one("#modal-allow", Input).value.split(",")
             allow = [part.strip() for part in patterns if part.strip()] or None
         try:
@@ -255,14 +276,155 @@ class PullModal(ModalScreen[PullRequest | None]):
         except ValueError as error:
             self.query_one("#modal-error", Static).update(Text(str(error)))
             return
-        self.dismiss(PullRequest(name, category, notes, allow, selection, with_mmproj))
+        self.dismiss(PullRequest(name, category, notes, allow, selection, with_mmproj, self.filename, self.revision))
+
+
+class RepoFilesModal(ModalScreen[tuple[providers.HubFile, str] | None]):
+    BINDINGS: ClassVar = [Binding("escape", "close", "Close")]
+    CSS = """
+    RepoFilesModal { align: center middle; background: rgba(0, 0, 0, 0.8); }
+    #repo-box {
+        width: 95%; height: 85%; border: heavy $hub-border; padding: 1 2; background: $surface;
+    }
+    #repo-title { text-style: bold; height: auto; }
+    #repo-controls, #repo-actions { height: 3; }
+    #repo-controls Input, #repo-controls Select { width: 1fr; min-width: 10; }
+    #repo-actions { align: right middle; }
+    #repo-table { height: 1fr; }
+    #repo-detail, #repo-status { height: auto; }
+    """
+
+    def __init__(self, item: SearchItem):
+        super().__init__()
+        self.item = item
+        self.revision = "main"
+        self.snapshot: providers.HubFiles | None = None
+        self.displayed_files: dict[str, providers.HubFile] = {}
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="repo-box"):
+            yield Static(Text(f"Repository files · {self.item.id}"), id="repo-title")
+            with Horizontal(id="repo-controls"):
+                yield Select([("Branch · main", "main")], allow_blank=False, value="main", id="repo-revisions")
+                yield Input(placeholder="Branch, tag, or commit SHA · Enter", id="repo-revision")
+            yield Input(placeholder="Filter paths…", id="repo-filter")
+            yield Checkbox("Checkpoints only", value=True, id="repo-checkpoints")
+            yield DataTable(cursor_type="row", id="repo-table")
+            yield Static(id="repo-detail")
+            yield Static(id="repo-status")
+            with Horizontal(id="repo-actions"):
+                yield Button("Close [Esc]", id="repo-close")
+                yield Button("Review pull [Enter]", id="repo-pull", variant="primary", disabled=True)
+
+    def on_mount(self) -> None:
+        table = self.query_one("#repo-table", DataTable)
+        table.add_columns("Format", "Size", "Path")
+        table.focus()
+        self._load_revision("main")
+        self.run_worker(self._load_history(), group="repo-history")
+
+    async def _load_history(self) -> None:
+        chooser = self.query_one("#repo-revisions", Select)
+        try:
+            history = await asyncio.to_thread(providers.hf_model_revisions, self.item.id)
+        except (OSError, ValueError):
+            chooser.tooltip = "History unavailable. Enter a branch, tag, or commit manually."
+            return
+        options = {"main": "Branch · main"}
+        for entry in history:
+            if entry.kind == "Commit":
+                label = f"{entry.date} · {entry.ref[:8]} · {entry.title}"
+            else:
+                label = f"{entry.kind} · {entry.title or entry.ref}"
+            options[entry.ref] = label
+        options.setdefault(self.revision, self.revision)
+        chooser.set_options((Text(label), revision) for revision, label in options.items())
+        chooser.value = self.revision
+
+    def _load_revision(self, revision: str) -> None:
+        self.revision, self.snapshot = revision, None
+        self._render_files()
+        self.query_one("#repo-status", Static).update(Text(f"Loading {revision}…"))
+        self.run_worker(self._fetch_files(revision), group="repo-files", exclusive=True)
+
+    async def _fetch_files(self, revision: str) -> None:
+        try:
+            self.snapshot = await asyncio.to_thread(providers.hf_model_files, self.item.id, revision)
+        except (OSError, ValueError) as error:
+            self.query_one("#repo-status", Static).update(Text(f"Cannot load {revision} · {error}"))
+            return
+        self._render_files()
+
+    def _render_files(self) -> None:
+        table = self.query_one("#repo-table", DataTable)
+        table.clear()
+        self.displayed_files.clear()
+        self._inspect(None)
+        if self.snapshot is None:
+            return
+        term = self.query_one("#repo-filter", Input).value.casefold().strip()
+        checkpoints_only = self.query_one("#repo-checkpoints", Checkbox).value
+        for file in self.snapshot.files:
+            if term not in file.path.casefold() or checkpoints_only and not file.is_checkpoint:
+                continue
+            self.displayed_files[file.path] = file
+            size = catalog.fmt_size(file.size_bytes) if file.size_bytes is not None else "—"
+            table.add_row(file.format, size, Text(file.path), key=file.path)
+        status = f"{self.revision} · {self.snapshot.commit[:12]} · {len(self.displayed_files)} of {len(self.snapshot.files)} files"
+        self.query_one("#repo-status", Static).update(Text(status))
+        if self.displayed_files:
+            self._inspect(next(iter(self.displayed_files.values())))
+
+    def _inspect(self, file: providers.HubFile | None) -> None:
+        gguf_file = bool(file and file.path.casefold().endswith(".gguf"))
+        self.query_one("#repo-pull", Button).disabled = not (file and file.is_checkpoint and not gguf_file)
+        detail = file.path if file else ""
+        if file and file.size_bytes is not None:
+            detail += f" · {file.size_bytes:,} bytes"
+        if gguf_file:
+            detail += " · Use the quant picker to pull complete GGUF bundles."
+        self.query_one("#repo-detail", Static).update(Text(detail))
+
+    @on(Select.Changed, "#repo-revisions")
+    def change_revision(self, event: Select.Changed) -> None:
+        if event.value is not Select.BLANK and event.value == event.select.value and event.value != self.revision:
+            self._load_revision(str(event.value))
+
+    @on(Input.Submitted, "#repo-revision")
+    def enter_revision(self, event: Input.Submitted) -> None:
+        if revision := event.value.strip():
+            self._load_revision(revision)
+
+    @on(Input.Changed, "#repo-filter")
+    @on(Checkbox.Changed, "#repo-checkpoints")
+    def filter_files(self) -> None:
+        self._render_files()
+
+    @on(DataTable.RowHighlighted, "#repo-table")
+    def highlight_file(self, event: DataTable.RowHighlighted) -> None:
+        self._inspect(self.displayed_files.get(event.row_key.value))
+
+    @on(DataTable.RowSelected, "#repo-table")
+    @on(Button.Pressed, "#repo-pull")
+    def choose_file(self, event: DataTable.RowSelected | Button.Pressed) -> None:
+        event.stop()
+        table = self.query_one("#repo-table", DataTable)
+        if self.snapshot and table.row_count:
+            key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
+            file = self.displayed_files.get(key)
+            if file and file.is_checkpoint and not file.path.casefold().endswith(".gguf"):
+                self.dismiss((file, self.snapshot.commit))
+
+    @on(Button.Pressed, "#repo-close")
+    def action_close(self) -> None:
+        self.dismiss(None)
 
 
 class ResultsModal(ModalScreen[None]):
     BINDINGS: ClassVar = [Binding("escape", "close", "Close")]
     CSS = """
     ResultsModal { align: center middle; background: rgba(0, 0, 0, 0.8); }
-    #result-box { width: 94%; height: 80%; background: #080808; border: heavy #4B0082; padding: 0 1; }
+    #result-box { width: 94%; height: 80%; background: $surface; border: heavy $hub-border; padding: 0 1; }
     #result-title { height: auto; padding: 1; text-style: bold; }
     #result-table { width: 1fr; }
     """
@@ -305,14 +467,16 @@ class CompareModal(ResultsModal):
 
 
 class PlanModal(ResultsModal):
-    def __init__(self, item: SearchItem, tiers: list[QuantTier], max_context: int, config: Config, hardware):
+    def __init__(self, item: SearchItem, tiers: list[QuantTier], max_context: int, config: Config, hardware,
+                 *, local_id: str | None = None, palette: Palette = PALETTES["midnight"]):
         super().__init__()
         self.item, self.config, self.hardware, self.max_context = item, config, hardware, max_context
+        self.local_id = local_id
         self.heading = f"Quantization plan · {item.id} · {max_context:,} context tokens"
         self.columns = ("Quant", "Weights GiB", "Runtime GiB", "Tokens/s", "Quality", "Fit")
         self.rows = [
             (tier.quant, _number(tier.weights_gb, 2), _number(tier.total_gb, 2),
-             _number(tier.tok_s), f"{tier.quality}%", _fit_badge(tier.verdict))
+             _number(tier.tok_s), f"{tier.quality}%", _fit_badge(tier.verdict, palette))
             for tier in tiers
         ]
 
@@ -332,6 +496,8 @@ class PlanModal(ResultsModal):
         self.query_one("#result-table", DataTable).focus()
 
     def _plan(self) -> runner.Launch:
+        if self.local_id is not None:
+            return runner.prepare(self.config, self.local_id, self.hardware, self.max_context)
         with catalog.database(self.config) as conn:
             rows = conn.execute("SELECT id, schema_json FROM models WHERE status='online'").fetchall()
         candidates = [self.item.id, f"weights/{providers.default_folder(self.item)}"]
@@ -373,15 +539,16 @@ class PlanModal(ResultsModal):
 
 
 class LaunchModal(ModalScreen[None]):
-    BINDINGS: ClassVar = [Binding("escape", "close", "Close")]
+    BINDINGS: ClassVar = [Binding("escape", "close", "Close"), Binding("s", "serve_model", "Serve", show=False)]
     CSS = """
     LaunchModal { align: center middle; background: rgba(0, 0, 0, 0.8); }
-    #launch-box { width: 90%; height: auto; padding: 1 2; background: #080808; border: heavy #4B0082; }
+    #launch-box { width: 90%; height: auto; padding: 1 2; background: $surface; border: heavy $hub-border; }
     """
 
-    def __init__(self, launch: runner.Launch):
+    def __init__(self, launch: runner.Launch, serve: runner.Launch | None = None):
         super().__init__()
         self.launch = launch
+        self.serve = serve
 
     def compose(self) -> ComposeResult:
         with Vertical(id="launch-box"):
@@ -389,6 +556,8 @@ class LaunchModal(ModalScreen[None]):
             yield Static(id="launch-status")
             with Horizontal(classes="preview-actions"):
                 yield Button("Launch [Enter]", id="launch-model")
+                if self.serve:
+                    yield Button("Serve [s]", id="serve-model")
                 yield Button("Copy Command", id="copy-command")
 
     def action_close(self):
@@ -396,9 +565,17 @@ class LaunchModal(ModalScreen[None]):
 
     @on(Button.Pressed, "#launch-model")
     def run_model(self):
+        self._execute(self.launch)
+
+    @on(Button.Pressed, "#serve-model")
+    def action_serve_model(self) -> None:
+        if self.serve:
+            self._execute(self.serve)
+
+    def _execute(self, launch: runner.Launch) -> None:
         try:
             with self.app.suspend():
-                self.launch.start()
+                launch.start()
         except (ValueError, OSError, subprocess.SubprocessError, SuspendNotSupported, KeyboardInterrupt) as error:
             message = str(error) or "Launch interrupted"
             self.query_one("#launch-status", Static).update(Text(message))
@@ -415,7 +592,7 @@ class PreviewModal(ModalScreen[None]):
     BINDINGS: ClassVar = [Binding("escape", "close", "Close")]
     CSS = """
     PreviewModal { align: center middle; background: rgba(0, 0, 0, 0.8); }
-    #preview-box { width: 94%; height: 85%; padding: 1; background: #080808; border: heavy #4B0082; }
+    #preview-box { width: 94%; height: 85%; padding: 1; background: $surface; border: heavy $hub-border; }
     #preview-table { height: 1fr; width: 1fr; }
     #preview-stats { height: 7; }
     """
@@ -481,17 +658,109 @@ class BrowserState:
 
 
 _BROWSER = {"m": "models", "d": "datasets"}
-_TABS = {"tab-models": "m", "tab-datasets": "d", "tab-local": "l"}
+_TABS = {"tab-models": "m", "tab-datasets": "d", "tab-local": "l", "tab-setup": "s"}
+_CHIPS = {
+    "m": {"all": "All", "fits": "Fits Hardware", "code": "Coding", "vlm": "Vision / VLM",
+          "thinking": "Reasoning", "gguf": "GGUF", "ollama": "Ollama"},
+    "d": {"all": "All", "small": "< 1 GB", "vision": "Vision", "finance": "Finance", "nlp": "NLP",
+          "tabular": "Tabular", "parquet": "Parquet"},
+    "l": {"all": "All", "models": "Models", "datasets": "Datasets", "offline": "Offline", "caches": "Discovered Caches"},
+}
+_COLUMNS = {
+    "m": (("compare", "★"), ("score", "Score"), ("name", "Model"), ("params", "Params"), ("quant", "Quant"),
+          ("ram", "RAM"), ("speed", "tok/s"), ("fit", "Fit"), ("downloads", "Downloads"), ("task", "Task")),
+    "d": (("name", "Dataset"), ("source", "Source"), ("scale", "Rows / Scale"), ("size", "Size"),
+          ("downloads", "Downloads"), ("task", "Task")),
+    "l": (("type", "Type"), ("name", "Catalog ID"), ("size", "Size"), ("status", "Status"), ("origin", "Origin"),
+          ("refs", "Refs"), ("notes", "Notes")),
+}
+_WIDE_ONLY = {"m": {"params", "speed", "downloads", "task"}, "d": {"downloads", "task"}, "l": {"refs", "notes"}}
+_ORIGINS = {**CACHE_NAMES, "managed": "Managed", "registered": "Registered", "hf_cache": "HF Cache"}
 
 
-class DatasetTable(DataTable):
+class BrowseTable(DataTable):
     class Scrolled(Message):
-        """The visible dataset rows may have changed."""
+        """The visible browser rows may have changed."""
+
+        def __init__(self, table: DataTable):
+            super().__init__()
+            self.table = table
 
     def watch_scroll_y(self, old_value: float, new_value: float) -> None:
         super().watch_scroll_y(old_value, new_value)
         if self.is_mounted and int(old_value) != int(new_value):
-            self.post_message(self.Scrolled())
+            self.post_message(self.Scrolled(self))
+
+
+class HelpModal(ModalScreen[None]):
+    BINDINGS: ClassVar = [Binding("escape", "close", "Close"), Binding("question_mark", "close", "Close", show=False)]
+    CSS = """
+    HelpModal { align: center middle; background: rgba(0, 0, 0, 0.65); }
+    #help-box { width: 76; max-width: 95%; height: auto; max-height: 92%; background: $surface;
+                border: solid $hub-border; padding: 1 2; }
+    #help-heading { color: $accent; text-style: bold; height: 2; }
+    """
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="help-box"):
+            yield Static("DataHub keyboard guide", id="help-heading")
+            yield Static(Text(
+                "Hardware fit\n"
+                "● FAST · Fits comfortably with high estimated throughput.\n"
+                "◐ GOOD · Fits comfortably at a more modest speed.\n"
+                "▲ TIGHT · Close to the memory limit. Try a smaller quant or shorter context.\n"
+                "✕ NO FIT · Exceeds available memory. ○ UNKNOWN means details are missing.\n\n"
+                "Quantization reduces weight size. Q4_K_M is a useful balance, Q8_0 is near-lossless, "
+                "and IQ4_XS is a compact option. Memory and speed are estimates.\n\n"
+                "1–4 / ← →  Switch tabs      /  Search        ↑ ↓  Move through results\n"
+                "Tab  Next control           Esc  Back        ?  Help       ,  Setup\n"
+                "Enter  Open selected item   p  Pull          f  Repository files\n"
+                "c  Mark for comparison      v  Compare       x  Quant plan\n"
+                "y  Copy command or loader   i  Verify        r  Refresh    q  Quit\n"
+                "Scroll for more results · m fetches the next page · Shift + ← → scrolls columns"
+            ))
+            yield Button("Close [Esc]", id="help-close")
+
+    def action_close(self) -> None:
+        self.dismiss()
+
+    @on(Button.Pressed, "#help-close")
+    def close_button(self) -> None:
+        self.dismiss()
+
+
+def _chips(prefix: str) -> ComposeResult:
+    with HorizontalScroll(classes="chips"):
+        for key, label in _CHIPS[prefix].items():
+            yield Button(label, id=f"{prefix}-chip-{key}", classes="-selected" if key == "all" else None)
+
+
+def _shell_command(argv: list[str]) -> str:
+    if os.name == "nt":
+        # PowerShell literals also protect wildcard and interpolation characters.
+        return " ".join("'" + part.replace("'", "''") + "'" if not part.isascii()
+                        or any(char.isspace() or char in "'`$&;|<>*?[](){}\"#" for char in part) else part
+                        for part in argv)
+    return shlex.join(argv)
+
+
+def dataset_loader(path: Path) -> str:
+    file = repr(path.as_posix())
+    extension = path.suffix.casefold()
+    if extension == ".parquet":
+        loader = f"pd.read_parquet({file})"
+    elif extension in {".jsonl", ".ndjson"}:
+        loader = f"pd.read_json({file}, lines=True)"
+    else:
+        loader = f"pd.read_csv({file}" + (", sep='\\t'" if extension == ".tsv" else "") + ")"
+    return f"import pandas as pd\n\ndf = {loader}\n"
+
+
+def _cached_schema(item: dict) -> dict:
+    try:
+        return json.loads(item.get("schema_json") or "{}")
+    except ValueError:
+        return {}
 
 
 class DataHubApp(App[None]):
@@ -500,150 +769,98 @@ class DataHubApp(App[None]):
         Binding("1", "switch_tab('tab-models')", "Models"),
         Binding("2", "switch_tab('tab-datasets')", "Datasets"),
         Binding("3", "switch_tab('tab-local')", "Local"),
+        Binding("4,comma", "switch_tab('tab-setup')", "Setup", show=False),
         Binding("left", "step_tab(-1)", "Previous tab", show=False, priority=True),
         Binding("right", "step_tab(1)", "Next tab", show=False, priority=True),
         Binding("shift+left", "scroll_results(-1)", "Scroll results left", show=False),
         Binding("shift+right", "scroll_results(1)", "Scroll results right", show=False),
         Binding("/", "focus_search", "Search"),
         Binding("escape", "focus_results", "Results", show=False),
-        Binding("m", "more", "More"),
+        Binding("m", "more", "Next page", show=False),
         Binding("p", "pull_selected", "Pull"),
+        Binding("f", "browse_files", "Files"),
         Binding("c", "mark", "Mark", tooltip="Mark or unmark a model for this session’s comparison"),
         Binding("v", "compare", "Compare", tooltip="Compare two or more marked models side by side"),
         Binding("x", "plan", "Quant plan", tooltip="Compare memory, speed, and fit across quantization options"),
+        Binding("y", "copy_selection", "Copy"),
+        Binding("i", "verify_selection", "Verify", show=False),
+        Binding("question_mark", "help", "Help"),
         Binding("r", "refresh_active", "Refresh", show=False),
         Binding("q", "quit", "Quit"),
     ]
 
     CSS = """
-    Screen {
-        background: #000000;
-        color: #e5e5e5;
+    Screen { background: $background; color: $hub-text; }
+    #telemetry { dock: top; height: 2; background: $surface; padding: 0 1; }
+    #hw-bar { width: 1fr; height: 1; }
+    #telemetry-status { width: auto; height: 1; }
+    #telemetry.-compact { layout: vertical; }
+    #telemetry.-compact Static { width: 100%; }
+    #tabs, #tabs > ContentSwitcher, #tabs TabPane { height: 1fr; }
+    #tabs TabPane { padding: 0 1; }
+    Tabs { background: $surface; height: 2; }
+    Tab { padding: 0 1; color: $hub-muted; }
+    Tab.-active { background: $hub-selection; color: $hub-text; text-style: bold; }
+    Underline > .underline--bar { color: $accent; }
+    .filter-bar { height: 3; align: left middle; }
+    .filter-bar Input, .filter-bar Select { margin-right: 1; }
+    .filter-bar Select { width: 19; }
+    .filter-bar Checkbox { background: $background; border: none; margin-right: 1; padding: 0 1; }
+    .filter-bar Button { margin-right: 1; min-width: 9; }
+    .q-input { width: 1fr; min-width: 12; }
+    .gb-input { width: 12; }
+    .chips { height: 2; scrollbar-size-horizontal: 0; align: left top; }
+    .chips Button, .inspector-actions Button {
+        width: auto; min-width: 0; min-height: 1; height: 1; border: none;
+        padding: 0 1; margin-right: 1; background: $surface; color: $hub-text;
     }
-    #hw-bar {
-        height: 3;
-        background: #0a0a0a;
-        border-bottom: solid #8B0000;
-        padding: 0 2;
-        content-align: left middle;
+    .chips Button.-selected, .inspector-actions Button.-primary { background: $hub-selection; color: $hub-text; }
+    .chips Button:focus, .inspector-actions Button:focus { background: $hub-selection; text-style: underline; }
+    .chips Button:hover, .inspector-actions Button:hover { background: $hub-selection; }
+    .split-body { height: 1fr; }
+    .split-body DataTable {
+        width: 2fr; height: 1fr; min-height: 0; background: $background;
+        border: solid $hub-border;
     }
-    TabbedContent {
-        height: 1fr;
-        background: #000000;
-    }
-    TabPane {
-        padding: 0 1;
-        background: #000000;
-    }
-    Tabs {
-        background: #0a0a0a;
-    }
-    Tab.-active {
-        background: #4B0082;
-        color: #ffffff;
-        text-style: bold;
-    }
-    Underline > .underline--bar {
-        color: #8B0000;
-    }
-    .filter-bar {
-        height: 3;
-        margin: 0;
-        align: left middle;
-    }
-    .filter-bar Input {
-        background: #0d0d0d;
-        border: solid #333333;
-        margin-right: 1;
-    }
-    .filter-bar Input:focus {
-        border: solid #8B0000;
-    }
-    .filter-bar Select {
-        margin-right: 1;
-        width: 19;
-    }
-    .filter-bar Checkbox {
-        background: #000000;
-        border: none;
-        margin-right: 1;
-        padding: 0 1;
-    }
-    .filter-bar Button {
-        margin-right: 1;
-        min-width: 10;
-    }
-    .q-input {
-        width: 1fr;
-    }
-    .secondary { margin-bottom: 1; }
-    .gb-input {
-        width: 12;
-    }
-    .split-body {
-        height: 1fr;
-    }
-    DataTable {
-        width: 2fr;
-        height: 1fr;
-        background: #000000;
-        border: solid #262626;
-    }
-    DataTable:focus {
-        border: solid #4B0082;
-    }
-    DataTable > .datatable--header {
-        background: #141414;
-        color: #ffffff;
-        text-style: bold;
-    }
-    DataTable > .datatable--cursor {
-        background: #4B0082;
-        color: #ffffff;
-    }
+    DataTable:focus { border: solid $accent; }
+    DataTable > .datatable--header { background: $surface; color: $hub-text; text-style: bold; }
+    DataTable > .datatable--odd-row { background: $background; }
+    DataTable > .datatable--even-row { background: $surface; }
+    DataTable > .datatable--cursor { background: $hub-selection; color: $hub-text; }
     .inspector {
-        width: 1fr;
-        min-width: 23;
-        max-width: 56;
-        height: 1fr;
-        margin-left: 1;
-        background: #070707;
-        border: solid #262626;
-        padding: 1 2;
+        width: 1fr; min-width: 23; max-width: 56; height: 1fr; margin-left: 1;
+        background: $surface; border: solid $hub-border; padding: 0 1;
     }
-    .inspector-title {
-        text-style: bold;
-        color: #ffffff;
-        border-bottom: solid #8B0000;
-        padding-bottom: 1;
-        margin-bottom: 1;
+    .inspector-title { height: 2; text-style: bold; color: $hub-text; border-bottom: solid $hub-border; }
+    .inspector-body { height: 1fr; }
+    .inspector-actions { height: 2; scrollbar-size-horizontal: 0; }
+    #l-actions { height: 4; }
+    .inspector-actions Button { background: $background; }
+    Screen.-narrow .split-body { layout: vertical; }
+    Screen.-narrow .split-body DataTable, Screen.-narrow .inspector {
+        width: 100%; max-width: 100%; min-width: 0; margin: 0;
     }
-    .inspector-body {
-        height: 1fr;
-    }
-    .inspector-btn {
-        width: 100%;
-        margin-top: 1;
-    }
+    Screen.-narrow .filter-bar Select { width: 14; }
     .preview-actions { height: 3; }
-    #pull-progress { height: 2; background: #120000; padding: 0 2; }
-    #pull-progress-text { height: 1; }
-    #pull-progress-bar { height: 1; }
-    #status-bar {
-        height: 1;
-        background: #120000;
-        color: #f5f5f5;
-        padding: 0 2;
-    }
-    Footer {
-        background: #0a0a0a;
-    }
+    #pull-progress { height: 2; background: $surface; padding: 0 1; }
+    #pull-progress-text, #pull-progress-bar { height: 1; }
+    #status-line { height: 1; background: $surface; padding: 0 1; }
+    #status-bar { width: 1fr; height: 1; color: $hub-muted; }
+    #page-spinner { height: 1; width: 5; background: $surface; }
+    Footer { background: $surface; }
     """
 
     def __init__(self, memory: str | float | None = None, max_context: int = 8192, *,
                  config: Config | None = None):
         super().__init__()
         self.config = config or resolve_config()
+        if self.config.theme not in PALETTES:
+            self.config = replace(self.config, theme="midnight")
+        for name, palette in PALETTES.items():
+            self.register_theme(palette.theme(name))
+        self.theme = self.config.theme
+        for name in self.available_themes.keys() - PALETTES.keys():
+            self.unregister_theme(name)
         self.hw = detect_hardware(memory)
         self.max_context = max_context
         self.active = "m"
@@ -652,122 +869,198 @@ class DataHubApp(App[None]):
         self.local_items: dict[str, dict] = {}
         self.local_busy = False
         self.pulling = False
+        self.compact = False
+        self.chips = dict.fromkeys(("m", "d", "l"), "all")
+        self.formats = dict.fromkeys(("m", "d"), "")
+        self.agent_states: list[mcp_install.Result] | None = None
+        self._catalog_temp: tempfile.TemporaryDirectory | None = None
+        self._catalog_generation = 0
+        self._catalog_config = self.config
 
     def compose(self) -> ComposeResult:
-        yield Static("", id="hw-bar")
+        with Horizontal(id="telemetry"):
+            yield Static(id="hw-bar")
+            yield Static(id="telemetry-status")
 
         with TabbedContent(id="tabs", initial="tab-models"):
             # --- TAB 1: MODELS ---
-            with TabPane("1: Models", id="tab-models"):
+            with TabPane("[1] Models", id="tab-models"):
                 uc_opts = [("All Use Cases", "")] + [(k, k) for k in sorted(providers.MODEL_USE_CASES)]
                 src_opts = [("Hugging Face", "hf"), ("Ollama", "ollama"), ("All Sources", "all")]
                 with Horizontal(classes="filter-bar"):
                     yield Input(placeholder="Search models (name, arch, keyword)...", id="m-query", classes="q-input")
                     yield Select(uc_opts, value="", allow_blank=False, id="m-usecase")
                     yield Select(src_opts, value="hf", allow_blank=False, id="m-source")
+                yield from _chips("m")
                 with Horizontal(classes="filter-bar secondary"):
                     yield Select([(label, key) for key, label in list(providers.SORTS.items())], value="downloads", allow_blank=False, id="m-sort")
                     yield Input(placeholder="Max GB", id="m-maxgb", classes="gb-input")
                     yield Checkbox("Fits", id="m-fits", tooltip="Show only models with a confirmed hardware fit.")
                     yield Checkbox("Ungated", value=True, id="m-ungated")
-                    yield Button("Search", variant="error", id="m-search-btn")
-                    yield Button("More [m]", id="m-more-btn", disabled=True)
+                    yield Button("Search", variant="primary", id="m-search-btn")
                 with Horizontal(classes="split-body"):
-                    yield DataTable(cursor_type="row", id="m-table")
+                    yield BrowseTable(cursor_type="row", zebra_stripes=True, id="m-table")
                     with Vertical(classes="inspector"):
                         yield Static("Model Inspector", classes="inspector-title")
                         with VerticalScroll(classes="inspector-body"):
                             yield Static("Select a model to inspect hardware fit & details.", id="m-inspector")
-                        yield Button("Pull model [p]", variant="error", id="m-pull-btn", classes="inspector-btn")
+                        with HorizontalScroll(classes="inspector-actions"):
+                            yield Button("[p] Pull Best Fit", id="m-pull-btn", classes="-primary")
+                            yield Button("[f] Repo files", id="m-files-btn", disabled=True)
+                        with HorizontalScroll(classes="inspector-actions"):
+                            yield Button("[x] Quant Plan", id="m-plan-btn")
+                            yield Button("[v] Compare", id="m-compare-btn")
 
             # --- TAB 2: DATASETS ---
-            with TabPane("2: Datasets", id="tab-datasets"):
+            with TabPane("[2] Datasets", id="tab-datasets"):
                 duc_opts = [("All Domains", "")] + [(k, k) for k in sorted(providers.DATASET_USE_CASES)]
                 dsrc_opts = [("Hugging Face", "hf"), ("OpenML", "openml"), ("Kaggle", "kaggle"), ("All Sources", "all")]
                 dsize_opts = [("Any Scale", "")] + [(k, k) for k in providers.DATASET_SIZE_MAP]
                 with Horizontal(classes="filter-bar"):
                     yield Input(placeholder="Search datasets (topic, domain, name)...", id="d-query", classes="q-input")
-                    yield Select(duc_opts, value="vision", allow_blank=False, id="d-usecase")
+                    yield Select(duc_opts, value="", allow_blank=False, id="d-usecase")
                     yield Select(dsrc_opts, value="hf", allow_blank=False, id="d-source")
                     yield Select(dsize_opts, value="", allow_blank=False, id="d-size")
+                yield from _chips("d")
                 with Horizontal(classes="filter-bar secondary"):
                     yield Select([(label, key) for key, label in providers.SORTS.items() if key != "score"], value="downloads", allow_blank=False, id="d-sort")
                     yield Input(placeholder="Max GB", id="d-maxgb", classes="gb-input")
                     yield Checkbox("Ungated", value=True, id="d-ungated")
-                    yield Button("Search", variant="error", id="d-search-btn")
-                    yield Button("More [m]", id="d-more-btn", disabled=True)
+                    yield Button("Search", variant="primary", id="d-search-btn")
                 with Horizontal(classes="split-body"):
-                    yield DatasetTable(cursor_type="row", id="d-table")
+                    yield BrowseTable(cursor_type="row", zebra_stripes=True, id="d-table")
                     with Vertical(classes="inspector"):
                         yield Static("Dataset Inspector", classes="inspector-title")
                         with VerticalScroll(classes="inspector-body"):
                             yield Static("Select a dataset to inspect details.", id="d-inspector")
-                        yield Button("Pull dataset [p]", variant="error", id="d-pull-btn", classes="inspector-btn")
+                        with HorizontalScroll(classes="inspector-actions"):
+                            yield Button("[p] Pull Dataset", id="d-pull-btn", classes="-primary")
 
             # --- TAB 3: LOCAL CATALOG ---
-            with TabPane("3: Local Catalog", id="tab-local"):
+            with TabPane("[3] Local (0)", id="tab-local"):
                 with Horizontal(classes="filter-bar"):
                     yield Input(placeholder="Filter by ID, category, or note…", id="l-query", classes="q-input")
                     yield Checkbox("Orphans only", value=False, id="l-orphans")
                     yield Button("Re-Scan Disk", variant="primary", id="l-scan-btn")
                     yield Button("Scan Project Deps", id="l-deps-btn")
+                yield from _chips("l")
                 with Horizontal(classes="split-body"):
-                    yield DataTable(cursor_type="row", id="l-table")
+                    yield DataTable(cursor_type="row", zebra_stripes=True, id="l-table")
                     with Vertical(classes="inspector"):
                         yield Static("Catalog Schema & Usages", classes="inspector-title")
                         with VerticalScroll(classes="inspector-body"):
                             yield Static("Select any local dataset or model.", id="l-inspector")
+                        with Vertical(id="l-actions"):
+                            with HorizontalScroll(classes="inspector-actions"):
+                                yield Button("[Enter] Open", id="l-open-btn", classes="-primary")
+                                yield Button("[i] Verify", id="l-verify-btn")
+                                yield Button("[x] Quant Plan", id="l-plan-btn")
+                            with HorizontalScroll(classes="inspector-actions"):
+                                yield Button("[y] Copy", id="l-copy-btn")
+
+            with TabPane("[4] Setup", id="tab-setup"):
+                yield SetupView(self.config)
 
         with Vertical(id="pull-progress"):
             yield Static(id="pull-progress-text")
             yield ProgressBar(total=None, show_eta=False, id="pull-progress-bar")
-        yield Static("Ready.", id="status-bar")
+        with Horizontal(id="status-line"):
+            yield Static("Ready · ? for help", id="status-bar")
+            yield LoadingIndicator(id="page-spinner")
         yield Footer()
 
     def on_mount(self):
         self.query_one("#pull-progress").display = False
-        model_table = self.query_one("#m-table", DataTable)
-        model_table.add_column("Cmp", key="compare")
-        model_table.add_columns("Score", "Model ID", "Params", "Quant", "RAM", "Speed", "Fit", "DLs", "Task")
-        datasets = self._table("d")
-        for label in ("Dataset ID", "Source", "Scale", "Size", "DLs", "Task"):
-            datasets.add_column(label, key=label.lower())
-        self.query_one("#l-table", DataTable).add_columns("Type", "ID", "Size", "Refs", "Notes")
+        self.query_one("#page-spinner").display = False
+        self.query_one("#l-actions").display = False
+        self._responsive(self.size.width, force=True)
         self.query_one("#m-table", DataTable).focus()
+        self._render_hardware()
+        self.refresh_agent_status()
         self._refresh_local()
         self._start_search("m")
+
+    def on_unmount(self) -> None:
+        if self._catalog_temp is not None:
+            self._catalog_temp.cleanup()
+
+    def on_resize(self, event: events.Resize) -> None:
+        if self.is_mounted and self.query("#m-table"):
+            self._responsive(event.size.width)
 
     def _status(self, message: str):
         self.query_one("#status-bar", Static).update(Text(message))
 
+    @property
+    def palette(self) -> Palette:
+        return PALETTES.get(self.theme, PALETTES["midnight"])
+
+    def _responsive(self, width: int, *, force: bool = False) -> None:
+        self.screen.set_class(width < 72, "-narrow")
+        self.query_one("#telemetry").set_class(width < 128, "-compact")
+        self.query_one(SetupView).set_class(width < 102, "-compact")
+        compact = width < 110
+        if compact == self.compact and not force:
+            return
+        self.compact = compact
+        for prefix, columns in _COLUMNS.items():
+            table = self._table(prefix)
+            row = table.cursor_row
+            table.clear(columns=True)
+            for key, label in columns:
+                if not compact or key not in _WIDE_ONLY[prefix]:
+                    table.add_column(label, key=key)
+            if prefix == "l":
+                self._render_local()
+            else:
+                for key, item in self.browsers[prefix].items.items():
+                    self._add_remote_row(prefix, key, item)
+            if table.row_count:
+                table.move_cursor(row=min(row, table.row_count - 1))
+
     def _table(self, prefix: str) -> DataTable:
         return self.query_one(f"#{prefix}-table", DataTable)
 
-    def _selected(self, prefix: str) -> SearchItem | None:
+    def _row_key(self, prefix: str) -> str | None:
         table = self._table(prefix)
         if not table.row_count:
             return None
-        key, _ = table.coordinate_to_cell_key(table.cursor_coordinate)
-        return self.browsers[prefix].items.get(key.value)
+        return table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
+
+    def _selected(self, prefix: str) -> SearchItem | None:
+        return self.browsers[prefix].items.get(self._row_key(prefix))
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "step_tab":
             focused = self.focused
             return not isinstance(self.screen, ModalScreen) and (
-                focused is None or not any(isinstance(widget, (Input, Select))
+                focused is None or not any(isinstance(widget, Input) or isinstance(widget, Select) and widget.expanded
                                            for widget in (focused, *focused.ancestors))
             )
         if action == "scroll_results":
             return not isinstance(self.screen, ModalScreen) and isinstance(self.focused, DataTable)
-        if action in {"mark", "compare", "plan"}:
+        if action in {"mark", "compare"}:
             return self.active == "m"
+        if action == "plan":
+            if self.active == "l" and self.query("#l-table"):
+                return (self.local_items.get(self._row_key("l")) or {}).get("kind") == "model"
+            return self.active == "m"
+        if action == "copy_selection":
+            return self.active in {"m", "d", "l"} and not isinstance(self.screen, ModalScreen)
+        if action == "verify_selection":
+            return self.active == "l" and not isinstance(self.screen, ModalScreen)
+        if action == "browse_files":
+            return self.active == "m" and not isinstance(self.screen, ModalScreen)
         if action in {"more", "pull_selected"}:
             return self.active in self.browsers
         return super().check_action(action, parameters)
 
     def action_switch_tab(self, tab: str):
         self.query_one("#tabs", TabbedContent).active = tab
-        self._table(_TABS[tab]).focus()
+        if tab == "tab-setup":
+            self.query_one("#setup-theme", Select).focus()
+        else:
+            self._table(_TABS[tab]).focus()
 
     def action_step_tab(self, direction: int) -> None:
         current = self.query_one("#tabs", TabbedContent).active
@@ -789,14 +1082,15 @@ class DataHubApp(App[None]):
         self.refresh_bindings()
         if self.active in self.browsers and self.browsers[self.active].options is None:
             self._start_search(self.active)
+        self._set_spinner()
 
     def action_focus_results(self):
-        if isinstance(self.screen, ModalScreen):
+        if isinstance(self.screen, ModalScreen) or self.active == "s":
             return
         self._table(self.active).focus()
 
     def action_focus_search(self):
-        self.query_one(f"#{self.active}-query", Input).focus()
+        self.query_one("#setup-path-value" if self.active == "s" else f"#{self.active}-query", Input).focus()
 
     def action_more(self):
         if self.active in self.browsers:
@@ -805,8 +1099,14 @@ class DataHubApp(App[None]):
     def action_refresh_active(self):
         if self.active == "l":
             self._refresh_local()
-        else:
+        elif self.active in self.browsers:
             self._start_search(self.active, force=True)
+        else:
+            self.refresh_agent_status()
+
+    def action_help(self) -> None:
+        if not isinstance(self.screen, ModalScreen):
+            self.push_screen(HelpModal())
 
     def _options(self, prefix: str) -> SearchOptions:
         def select(key: str) -> str:
@@ -819,7 +1119,27 @@ class DataHubApp(App[None]):
         return SearchOptions(query=self.query_one(f"#{prefix}-query", Input).value.strip(),
                              use_case=select("usecase"), source=select("source"), sort=select("sort"),
                              max_gb=parse_memory(limit) if limit else None, ungated=checked("ungated"),
-                             fits=prefix == "m" and checked("fits"), size=select("size") if prefix == "d" else "")
+                             fits=prefix == "m" and checked("fits"), size=select("size") if prefix == "d" else "",
+                             format=self.formats[prefix])
+
+    def _apply_chip(self, prefix: str, chip: str) -> None:
+        self.chips[prefix] = chip
+        for key in _CHIPS[prefix]:
+            self.query_one(f"#{prefix}-chip-{key}").set_class(key == chip, "-selected")
+        if prefix == "l":
+            self._render_local()
+            return
+        if prefix == "m":
+            self.query_one("#m-fits", Checkbox).value = chip == "fits"
+            self.query_one("#m-usecase", Select).value = chip if chip in {"code", "vlm", "thinking"} else ""
+            self.query_one("#m-source", Select).value = "ollama" if chip == "ollama" else "hf"
+            self.formats["m"] = "gguf" if chip == "gguf" else ""
+        else:
+            self.query_one("#d-usecase", Select).value = chip if chip in {"vision", "finance", "nlp", "tabular"} else ""
+            self.query_one("#d-source", Select).value = "hf"
+            self.query_one("#d-maxgb", Input).value = "0.93" if chip == "small" else ""
+            self.formats["d"] = "parquet" if chip == "parquet" else ""
+        self._start_search(prefix)
 
     def _start_search(self, prefix: str, *, force: bool = False):
         state = self.browsers[prefix]
@@ -840,73 +1160,105 @@ class DataHubApp(App[None]):
         state.errors.clear()
         state.cursors.clear()
         self._table(prefix).clear()
+        if prefix == "m":
+            self.query_one("#m-files-btn", Button).disabled = True
         self.query_one(f"#{prefix}-inspector", Static).update("Searching…")
         self._load_page(prefix, first=True)
 
-    def _load_page(self, prefix: str, *, first: bool = False):
+    def _set_spinner(self) -> None:
+        state = self.browsers.get(self.active)
+        self.query_one("#page-spinner").display = bool(state and state.busy)
+
+    def _initial_target(self) -> int:
+        return max(60, self.size.height + 20)
+
+    def _load_page(self, prefix: str, *, first: bool = False, fill: bool = False):
         state = self.browsers[prefix]
         if state.busy or state.options is None or (not first and not state.cursor):
             return
         state.busy = True
-        self.query_one(f"#{prefix}-more-btn", Button).disabled = True
-        self._status(f"Searching {_BROWSER[prefix]}…")
-        self.run_worker(self._fetch(prefix, state.generation, state.options, state.cursor),
+        self._set_spinner()
+        if self.active == prefix:
+            self._status(f"Searching {_BROWSER[prefix]}…" if first else "Loading more…")
+        self.run_worker(self._fetch(prefix, state.generation, state.options, state.cursor, fill=first or fill),
                         group=f"search-{prefix}", exclusive=True)
 
-    async def _fetch(self, prefix: str, generation: int, options: SearchOptions, cursor: str | None):
+    def _add_remote_row(self, prefix: str, key: str, item: SearchItem) -> None:
+        table = self._table(prefix)
+        if prefix == "m":
+            tier = item.fit
+            cells = {
+                "compare": Text("[*]" if key in self.marked else ""), "score": _right(tier.score),
+                "name": Text(item.id), "params": _right(fmt_params(item.model.params)),
+                "quant": tier.quant, "ram": _right(_number(tier.total_gb)), "speed": _right(_number(tier.tok_s)),
+                "fit": _fit_badge(tier.verdict, self.palette), "downloads": _right(_fmt_dls(item.downloads)),
+                "task": Text(item.task),
+            }
+        else:
+            ident = f"{item.id} · {item.name}" if item.name else item.id
+            cells = {"name": Text(ident), "source": item.source, "scale": _right(item.rows_bucket or "-"),
+                     "size": _right(item.size_label), "downloads": _right(_fmt_dls(item.downloads)), "task": Text(item.task)}
+        table.add_row(*(cells[column.value] for column in table.columns), key=key)
+
+    async def _fetch(self, prefix: str, generation: int, options: SearchOptions, cursor: str | None, *, fill: bool):
+        state = self.browsers[prefix]
         try:
-            page = await asyncio.to_thread(providers.search, _BROWSER[prefix], options, self.hw,
-                                           self.max_context, cursor=cursor)
+            while True:
+                page = await asyncio.to_thread(providers.search, _BROWSER[prefix], options, self.hw,
+                                               self.max_context, cursor=cursor, page_size=60)
+                if state.generation != generation:
+                    return
+                state.cursors.add(cursor)
+                state.cursor = page.next_cursor if page.next_cursor not in state.cursors else None
+                state.errors.update(page.errors)
+                for item in page.items:
+                    key = f"{item.source}:{item.id}"
+                    if key in state.items:
+                        continue
+                    if prefix == "d" and (item.stats_resolved or item.source != "hf") and not providers.dataset_size_matches(item, options):
+                        continue
+                    state.items[key] = item
+                    self._add_remote_row(prefix, key, item)
+                if prefix == "d":
+                    self._enrich_visible_datasets()
+                if not state.cursor or not fill or len(state.items) >= self._initial_target():
+                    break
+                cursor = state.cursor
+                if self.active == prefix:
+                    self._status(f"{len(state.items)} {_BROWSER[prefix]} loaded · Loading more…")
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            state = self.browsers[prefix]
+            if state.generation == generation:
+                state.errors.add(str(error))
+        finally:
             if state.generation == generation:
                 state.busy = False
-                self.query_one(f"#{prefix}-more-btn", Button).disabled = state.cursor is None
-                self._status(str(error))
-                if not state.items:
-                    self.query_one(f"#{prefix}-inspector", Static).update(Text(str(error)))
-            return
-        state = self.browsers[prefix]
+                self._set_spinner()
         if state.generation != generation:
             return
-        state.cursors.add(cursor)
-        state.cursor = page.next_cursor if page.next_cursor not in state.cursors else None
-        state.errors.update(page.errors)
-        table = self._table(prefix)
-        for item in page.items:
-            key = f"{item.source}:{item.id}"
-            if key in state.items:
-                continue
-            if prefix == "d" and (item.stats_resolved or item.source != "hf") and not providers.dataset_size_matches(item, options):
-                continue
-            state.items[key] = item
-            if prefix == "m":
-                tier = item.fit
-                table.add_row(Text("[*]" if key in self.marked else ""), tier.score, Text(item.id),
-                              fmt_params(item.model.params), tier.quant, _number(tier.total_gb, 2),
-                              _number(tier.tok_s), _fit_badge(tier.verdict), _fmt_dls(item.downloads), item.task,
-                              key=key)
-            else:
-                ident = f"{item.id} · {item.name}" if item.name else item.id
-                table.add_row(Text(ident), item.source, item.rows_bucket or "-", item.size_label,
-                              _fmt_dls(item.downloads), Text(item.task), key=key)
-        if prefix == "d":
-            self._enrich_visible_datasets()
-        state.busy = False
-        self.query_one(f"#{prefix}-more-btn", Button).disabled = state.cursor is None
         detail = f" · {'; '.join(sorted(state.errors))}" if state.errors else ""
         if self.active == prefix:
             self._status(f"{len(state.items)} {_BROWSER[prefix]} loaded" + detail)
         if not state.items:
-            message = "No matches on this page. Press m for more." if state.cursor else "No matching results."
+            message = "No matching results."
+            if state.cursor:
+                message += " Press m to retry the next page."
             if prefix == "m" and options.fits:
                 message += " Turn off Fits to include models with unknown hardware requirements."
             self.query_one(f"#{prefix}-inspector", Static).update(Text(message + detail))
 
-    @on(DatasetTable.Scrolled)
-    def dataset_scrolled(self):
-        if self.active == "d":
+    def _maybe_load_more(self, prefix: str, last_row: int) -> None:
+        table = self._table(prefix)
+        if self.active == prefix and table.row_count and table.row_count - last_row <= 12:
+            self._load_page(prefix)
+
+    @on(BrowseTable.Scrolled)
+    def browser_scrolled(self, event: BrowseTable.Scrolled) -> None:
+        prefix = (event.table.id or "").partition("-")[0]
+        if self.active != prefix:
+            return
+        if prefix == "d":
             self._enrich_visible_datasets()
+        self._maybe_load_more(prefix, int(event.table.scroll_y) + event.table.size.height - 2)
 
     def _enrich_visible_datasets(self, highlighted: str | None = None):
         state = self.browsers["d"]
@@ -935,13 +1287,15 @@ class DataHubApp(App[None]):
             table.remove_row(key)
             self._enrich_visible_datasets()
             if not table.row_count:
-                self.query_one("#d-inspector", Static).update("No matches on this page. Press m for more."
+                self.query_one("#d-inspector", Static).update("Looking for datasets within the size limit…"
                                                             if state.cursor else "No results match the size filter.")
+            if self.active == "d" and state.cursor and not state.errors and table.row_count < self._initial_target():
+                self._load_page("d", fill=True)
             return
         selected = self._selected("d")
         state.items[key] = result
-        table.update_cell(key, "size", result.size_label, update_width=True)
-        table.update_cell(key, "scale", result.rows_bucket, update_width=True)
+        table.update_cell(key, "size", _right(result.size_label), update_width=True)
+        table.update_cell(key, "scale", _right(result.rows_bucket), update_width=True)
         if selected and selected.id == item.id and selected.source == item.source:
             self._inspect_remote("d", result)
 
@@ -972,10 +1326,22 @@ class DataHubApp(App[None]):
         prefix, _, action = (event.button.id or "").partition("-")
         if action == "search-btn":
             self._start_search(prefix, force=True)
-        elif action == "more-btn":
-            self._load_page(prefix)
+        elif action.startswith("chip-"):
+            self._apply_chip(prefix, action.removeprefix("chip-"))
         elif action == "pull-btn":
             self.action_pull_selected()
+        elif action == "files-btn":
+            self.action_browse_files()
+        elif action == "plan-btn":
+            self.action_plan()
+        elif action == "compare-btn":
+            self.action_compare()
+        elif action == "open-btn":
+            self._open_local()
+        elif action == "copy-btn":
+            self.action_copy_selection()
+        elif action == "verify-btn":
+            self.action_verify_selection()
         elif action in {"scan-btn", "deps-btn"}:
             self._refresh_local(action)
 
@@ -986,6 +1352,7 @@ class DataHubApp(App[None]):
         if prefix == "l":
             if key in self.local_items:
                 self._inspect_local(self.local_items[key])
+                self.refresh_bindings()
             return
         if prefix not in self.browsers:
             return
@@ -994,49 +1361,93 @@ class DataHubApp(App[None]):
             self._inspect_remote(prefix, item)
             if prefix == "d":
                 self._enrich_visible_datasets(key)
-            remaining = event.data_table.row_count - event.cursor_row - 1
-            if prefix == self.active and remaining <= 5:
-                self._load_page(prefix)
+            self._maybe_load_more(prefix, event.cursor_row)
 
     @on(DataTable.RowSelected)
     def row_selected(self, event: DataTable.RowSelected):
         if event.data_table.id in ("m-table", "d-table"):
             self.action_pull_selected()
         elif event.data_table.id == "l-table":
-            item = self.local_items.get(event.row_key.value)
-            if not item or item["status"] != "online":
-                return
-            if item["kind"] == "dataset":
-                self.push_screen(PreviewModal(self.config, item["id"]))
-            else:
-                try:
-                    self.push_screen(LaunchModal(runner.prepare(self.config, item["id"], self.hw, self.max_context)))
-                except (ValueError, OSError) as error:
-                    self._status(str(error))
+            self._open_local(event.row_key.value)
+
+    def _open_local(self, key: str | None = None) -> None:
+        item = self.local_items.get(key or self._row_key("l"))
+        if not item or item["status"] != "online":
+            if item:
+                self._status(f"{item['id']} is {item['status']}. View its cached details in the Inspector.")
+            return
+        if item["kind"] == "dataset":
+            self.push_screen(PreviewModal(self._catalog_config, item["id"]))
+            return
+        try:
+            launch = runner.prepare(self._catalog_config, item["id"], self.hw, self.max_context)
+            serve = runner.prepare(self._catalog_config, item["id"], self.hw, self.max_context, serve=True)
+        except (SystemExit, ValueError, OSError, sqlite3.Error) as error:
+            self._status(str(error))
+        else:
+            self.push_screen(LaunchModal(launch, serve))
+
+    def _verdict(self, tier: QuantTier) -> Text:
+        badge = _fit_badge(tier.verdict, self.palette)
+        result = Text()
+        result.append_text(badge)
+        result.append("\n")
+        memory = tier.total_gb
+        safe = self.hw.comfortable_gb or self.hw.vram_gb
+        speed = f" at about {tier.tok_s:g} tok/s" if tier.tok_s is not None else ""
+        if memory is None or tier.verdict == "UNKNOWN":
+            result.append("This result does not report enough detail to estimate hardware fit.")
+            return result
+        if tier.verdict == "MAC-ONLY":
+            result.append("This build targets Apple Silicon. Look for a compatible GGUF or another backend.")
+        elif tier.verdict == "TOO-BIG":
+            result.append(f"Needs about {memory:g} GiB at {tier.quant}. Try a smaller quant or shorter context.")
+        elif tier.verdict == "TIGHT" or safe and memory > safe:
+            result.append(f"{tier.quant} needs about {memory:g} GiB. Try a smaller quant to leave room for other apps.")
+        elif tier.verdict == "SLOW(CPU)":
+            result.append(f"{tier.quant} uses about {memory:g} GiB and may run slowly on this CPU{speed}.")
+        else:
+            headroom = f" Leaves {max(0, safe - memory):.1f} GiB of safe headroom." if safe else ""
+            result.append(f"Runs {'fast ' if tier.verdict == 'FAST' else ''}on your {self.hw.chip} with "
+                          f"{tier.quant}{speed}, using about {memory:g} GiB.{headroom}")
+        if safe:
+            ratio = memory / safe
+            filled = min(10, max(0, round(ratio * 10)))
+            result.append("\n")
+            result.append("█" * filled + "░" * (10 - filled), style=badge.style)
+            result.append(f" {ratio:.0%} of {safe:g} GiB safe RAM")
+        return result
 
     def _inspect_remote(self, prefix: str, item: SearchItem):
-        lines = [item.id, "", f"Source  {item.source}", f"Task  {item.task or '—'}",
-                 f"Disk  {item.size_label}", f"Downloads  {item.downloads:,}", f"Likes  {item.likes:,}",
-                 f"Access  {'Gated' if item.gated else 'Open'}"]
+        panel = Text(item.id + "\n\n", style=self.palette.text)
+        if prefix == "m":
+            self.query_one("#m-files-btn", Button).disabled = item.source != "hf"
+            if item.fit:
+                panel.append_text(self._verdict(item.fit))
+                panel.append(f"\n\nParameters   {fmt_params(item.model.params)}"
+                             f"\nContext      {self.max_context:,} tokens"
+                             f"\nFit score    {item.fit.score}/100")
+            if providers.gguf_hint(item):
+                panel.append("\n\nPress p to choose a GGUF quantization.", style=self.palette.accent)
+            if item.pull_ref:
+                panel.append(f"\nSelected tag   {item.pull_ref}")
+            panel.append(f"\nDownload Size  {item.size_label}")
+        else:
+            rows = f"{item.num_rows:,} rows" + ("+" if item.partial else "") if item.num_rows is not None else item.rows_bucket
+            summary = [part for part in (rows, f"{item.columns:,} columns" if item.columns else "",
+                                         item.size_label if item.disk_bytes is not None else "") if part and part != "-"]
+            panel.append(" · ".join(summary) if summary else "Dataset details are loading or unavailable.", style="bold")
+            if rows and item.num_rows is not None and item.rows_bucket and rows != item.rows_bucket:
+                rows += f" ({item.rows_bucket})"
+            panel.append(f"\n\nDownload Size   {item.size_label}\nRows / Scale    {rows or 'Unknown'}")
+            if item.columns:
+                panel.append("\nPreview         SQL after download for supported table files")
+        panel.append(f"\nSource         {item.source}\nTask           {item.task or 'Unspecified'}"
+                     f"\nPopularity     {item.downloads:,} downloads · {item.likes:,} likes"
+                     f"\nLicense / Access  {item.license or 'Unspecified'} · {'Gated' if item.gated else 'Open'}")
         if item.note:
-            lines += ["", item.note]
-        if item.size_tags:
-            lines += ["Available sizes  " + ", ".join(item.size_tags)]
-        if item.pull_ref:
-            lines += [f"Selected tag  {item.pull_ref}"]
-        if prefix == "m" and providers.gguf_hint(item):
-            lines += ["", "Press p to choose a GGUF quantization."]
-        if item.fit:
-            tier = item.fit
-            lines += ["", f"Parameters  {fmt_params(item.model.params)}",
-                      f"Active  {fmt_params(item.model.active_params)}",
-                      f"Quant  {tier.quant}", f"Runtime  {_number(tier.total_gb, 2)} GiB",
-                      f"Speed  {_number(tier.tok_s)} tok/s", f"Context  {self.max_context:,} tokens",
-                      f"Fit  {tier.verdict}", f"Score  {tier.score}/100",
-                      *[f"  {metric.title()}  {value}/100" for metric, value in tier.dimensions.items()]]
-        elif item.rows_bucket:
-            lines.append(f"Scale  {item.rows_bucket}")
-        self.query_one(f"#{prefix}-inspector", Static).update(Text("\n".join(lines)))
+            panel.append("\n\n" + item.note, style=self.palette.muted)
+        self.query_one(f"#{prefix}-inspector", Static).update(panel)
 
     def action_mark(self):
         item = self._selected("m") if self.active == "m" else None
@@ -1068,7 +1479,72 @@ class DataHubApp(App[None]):
     def action_plan(self):
         if self.active == "m" and (item := self._selected("m")):
             self.push_screen(PlanModal(item, build_quant_plan(item.model, self.hw, self.max_context),
-                                       self.max_context, self.config, self.hw))
+                                       self.max_context, self._catalog_config, self.hw, palette=self.palette))
+        elif self.active == "l" and (row := self.local_items.get(self._row_key("l"))) and row["kind"] == "model":
+            schema = _cached_schema(row)
+            params, active = parse_parameters(row["id"])
+            spec = ModelSpec(row["id"], schema.get("params") or params, active,
+                             disk_bytes=row["size_bytes"], quantization=schema.get("quant", ""))
+            item = SearchItem("local", row["id"], model=spec)
+            self.push_screen(PlanModal(item, build_quant_plan(spec, self.hw, self.max_context),
+                                       self.max_context, self._catalog_config, self.hw,
+                                       local_id=row["id"], palette=self.palette))
+
+    def copy_text(self, text: str, message: str) -> None:
+        self.run_worker(self._copy_text(text, message), group="clipboard")
+
+    async def _copy_text(self, text: str, message: str) -> None:
+        try:
+            await asyncio.to_thread(mcp_install.copy_text, text)
+        except (OSError, ValueError):
+            self.copy_to_clipboard(text)
+        self.notify(message)
+
+    def action_copy_selection(self) -> None:
+        if self.active in self.browsers and (item := self._selected(self.active)):
+            model = self.active == "m"
+            ident = f"ollama:{item.pull_ref}" if item.source == "ollama" and item.pull_ref else item.id
+            command = ["dhub", "pull" if model else "pull-dataset", ident]
+            if not model:
+                options = self.browsers["d"].options
+                category = "kaggle" if item.source == "kaggle" else options.use_case if options else ""
+                command.extend(("--category", category or "datasets"))
+            self.copy_text(_shell_command(command), "Copied pull command")
+        elif self.active == "l" and (row := self.local_items.get(self._row_key("l"))):
+            self.run_worker(self._copy_local(row), group="local-copy")
+
+    async def _copy_local(self, row: dict) -> None:
+        if row["status"] != "online":
+            self.notify(f"{row['id']} is {row['status']}.", severity="warning")
+            return
+        try:
+            if row["kind"] == "dataset":
+                files = await asyncio.to_thread(preview.dataset_files, self._catalog_config, row["id"])
+                text, message = dataset_loader(files[0]), "Copied Python loader snippet"
+            else:
+                serve = not _cached_schema(row).get("ollama_model")
+                launch = await asyncio.to_thread(runner.prepare, self._catalog_config, row["id"], self.hw,
+                                                 self.max_context, serve=serve)
+                text, message = _shell_command(launch.argv), "Copied model command"
+        except (OSError, ValueError, sqlite3.Error, SystemExit) as error:
+            self.notify(str(error), severity="error")
+        else:
+            self.copy_text(text, message)
+
+    def action_verify_selection(self) -> None:
+        if self.active == "l" and (row := self.local_items.get(self._row_key("l"))):
+            self.run_worker(self._verify(row["id"]), group="verify", exclusive=True)
+
+    async def _verify(self, ident: str) -> None:
+        self._status(f"Verifying {ident}…")
+        try:
+            report, = await asyncio.to_thread(archive.verify, self._catalog_config, ident)
+        except (OSError, sqlite3.Error, ValueError, SystemExit) as error:
+            self.notify(str(error), severity="error")
+        else:
+            self._status(f"{ident} · verification {report['status']}")
+            self.notify(f"{ident} · {report['status']}",
+                        severity="warning" if report["status"] in {"missing", "changed"} else "information")
 
     def action_pull_selected(self):
         if self.active not in self.browsers:
@@ -1080,6 +1556,18 @@ class DataHubApp(App[None]):
             kind = _BROWSER[self.active]
             self.push_screen(PullModal(kind, item, self.config, self.hw, self.max_context),
                              partial(self._begin_pull, kind, item))
+
+    def action_browse_files(self) -> None:
+        item = self._selected("m") if self.active == "m" else None
+        if item and item.source == "hf":
+            self.push_screen(RepoFilesModal(item), partial(self._review_file_pull, item))
+
+    def _review_file_pull(self, item: SearchItem, selected: tuple[providers.HubFile, str] | None) -> None:
+        if selected is None or self.pulling:
+            return
+        file, revision = selected
+        self.push_screen(PullModal("models", item, self.config, self.hw, self.max_context,
+                                   filename=file.path, revision=revision), partial(self._begin_pull, "models", item))
 
     def _begin_pull(self, kind: str, item: SearchItem, request: PullRequest | None):
         if request is not None:
@@ -1106,7 +1594,8 @@ class DataHubApp(App[None]):
             path = await asyncio.to_thread(providers.pull, kind, item, request.name, category=request.category,
                                            notes=request.notes, allow=request.allow, config=self.config, progress=report,
                                            hardware=self.hw, context=self.max_context,
-                                           selection=request.selection, with_mmproj=request.with_mmproj)
+                                           selection=request.selection, with_mmproj=request.with_mmproj,
+                                           filename=request.filename, revision=request.revision)
         except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError, SystemExit) as error:
             self._status(f"Download failed · {error}")
         else:
@@ -1118,7 +1607,7 @@ class DataHubApp(App[None]):
 
     def _refresh_local(self, action: str = ""):
         if action == "deps-btn" and self.config.projects_root is None:
-            self._status("Set PROJECTS_ROOT or start DataHub with --projects-root to scan dependencies.")
+            self._status("Add a Projects root in Setup before scanning dependencies.")
             return
         if self.local_busy:
             if action:
@@ -1128,15 +1617,30 @@ class DataHubApp(App[None]):
             return
         self.local_busy = True
         if action:
-            self._status("Scanning projects…" if action == "deps-btn" else "Scanning disk…")
-        self.run_worker(self._load_local(action), group="catalog")
+            labels = {"deps-btn": "Scanning projects…", "scan-btn": "Scanning disk…",
+                      "discover": "Discovering local caches…"}
+            self._status(labels[action])
+        active = self.config
+        temporary = not active.db_path.is_file() and action not in {"scan-btn", "deps-btn"}
+        if temporary:
+            if self._catalog_temp is None:
+                self._catalog_temp = tempfile.TemporaryDirectory(prefix="datahub-session-")
+            session_db = Path(self._catalog_temp.name) / f"{hash(active.data_root)}.db"
+            active = replace(active, catalog_file=session_db)
+        first_discovery = temporary and not active.db_path.exists()
+        adopt_session = not temporary and self._catalog_config.catalog_file is not None
+        self.run_worker(self._load_local(action, active, self._catalog_generation, first_discovery or adopt_session),
+                        group="catalog")
 
-    def _read_local(self, action: str) -> dict[str, dict]:
+    @staticmethod
+    def _read_local(action: str, config: Config, discover_on_open: bool) -> dict[str, dict]:
         if action == "scan-btn":
-            catalog.cmd_scan(argparse.Namespace(deps=False, quiet=True, config=self.config))
-        with catalog.database(self.config) as conn:
+            catalog.cmd_scan(argparse.Namespace(deps=False, quiet=True, config=config))
+        if action == "discover" or discover_on_open:
+            catalog.cmd_scan(argparse.Namespace(discovery_only=True, quiet=True, config=config))
+        with catalog.database(config) as conn:
             if action == "deps-btn":
-                catalog.refresh_usages(conn, self.config)
+                catalog.refresh_usages(conn, config)
             usages = defaultdict(list)
             for row in conn.execute("SELECT * FROM usages ORDER BY project, file_path, line_no"):
                 usages[row["item_type"], row["item_id"]].append(dict(row))
@@ -1146,60 +1650,150 @@ class DataHubApp(App[None]):
                 for row in conn.execute(f"SELECT * FROM {kind}s ORDER BY id")
             }
 
-    async def _load_local(self, action: str):
+    async def _load_local(self, action: str, config: Config, generation: int, discover_on_open: bool):
         try:
-            self.local_items = await asyncio.to_thread(self._read_local, action)
-        except (OSError, sqlite3.Error, SystemExit) as error:
+            rows = await asyncio.to_thread(self._read_local, action, config, discover_on_open)
+        except (OSError, ValueError, sqlite3.Error, SystemExit) as error:
             self._status(str(error))
         else:
-            self._render_local()
-            if action:
-                self._status(f"{len(self.local_items)} catalog items indexed")
+            if generation == self._catalog_generation:
+                self._catalog_config = config
+                self.local_items = rows
+                self._render_local()
+                if action:
+                    self._status(f"{len(rows)} catalog items indexed")
         finally:
             self.local_busy = False
+        self._render_hardware()
+        self.query_one(SetupView).refresh_storage(self.config, self.local_items)
+
+    def rescan_caches(self) -> None:
+        self._refresh_local("discover")
+
+    def apply_settings(self, config: Config) -> None:
+        previous = self.config
+        self.config = config
+        if config.data_root != previous.data_root:
+            self._catalog_generation += 1
+            self._catalog_config = config
+            self.local_items.clear()
+            self._render_local()
+            self._refresh_local()
+        if config.theme != previous.theme:
+            self.theme = config.theme
+            self._responsive(self.size.width, force=True)
+            if self.active in self.browsers and (item := self._selected(self.active)):
+                self._inspect_remote(self.active, item)
+        self.query_one(SetupView).refresh_storage(config, self.local_items)
+        self._render_hardware()
+
+    def refresh_agent_status(self) -> None:
+        self.run_worker(self._load_agent_status(), group="agent-status", exclusive=True)
+
+    async def _load_agent_status(self) -> None:
+        try:
+            self.agent_states = await asyncio.to_thread(mcp_install.user_client_status)
+        except (OSError, ValueError) as error:
+            self.notify(str(error), severity="error")
+            return
+        self.query_one(SetupView).show_agents(self.agent_states)
         self._render_hardware()
 
     def _render_hardware(self):
         hw = self.hw
+        palette = self.palette
         datasets = sum(item["kind"] == "dataset" for item in self.local_items.values())
-        size = sum(item["size_bytes"] for item in self.local_items.values())
-        banner = (f"{hw.chip}  ·  {hw.ram_gb:.1f} GiB RAM  ·  {hw.accelerator}  ·  "
-                  f"{hw.vram_gb:.1f} GiB usable  ·  ~{hw.bandwidth_gb_s:g} GB/s\n"
-                  f"{self.config.data_root}  ·  {datasets} datasets  ·  {len(self.local_items) - datasets} models"
-                  f"  ·  {catalog.fmt_size(size)}")
-        self.query_one("#hw-bar", Static).update(Text(banner))
+        models = len(self.local_items) - datasets
+        memory_label = "Unified" if hw.accelerator == "apple_silicon" else "RAM"
+        safe = hw.comfortable_gb or hw.vram_gb
+        brand = Text("DATAHUB", style=f"bold {palette.accent}")
+        brand.append(f"  {hw.chip} · {hw.ram_gb:g} GiB {memory_label} · {safe:g} GiB Safe · {hw.bandwidth_gb_s:g} GB/s",
+                     style=palette.text)
+        self.query_one("#hw-bar", Static).update(brand)
+        wired = sum(item.configured and not item.error for item in self.agent_states or ())
+        mcp = f"{wired} {'agent' if wired == 1 else 'agents'}" if wired else "checking" if self.agent_states is None else "not wired"
+        status = Text()
+        status.append(f" {datasets} datasets · {models} models ", style=f"{palette.text} on {palette.background}")
+        status.append(f"  MCP: {mcp}  ", style=palette.success if wired else palette.muted)
+        status.append(f" {palette.label} ", style=f"{palette.text} on {palette.selection}")
+        self.query_one("#telemetry-status", Static).update(status)
+        self.query_one("#tabs", TabbedContent).get_tab("tab-local").label = Text(f"[3] Local ({len(self.local_items)})")
 
     def _render_local(self):
         table = self._table("l")
         query = self.query_one("#l-query", Input).value.casefold().strip()
         orphans = self.query_one("#l-orphans", Checkbox).value
+        chip = self.chips["l"]
+        selected = self._row_key("l")
         table.clear()
+        selected_row = 0
         for key, item in self.local_items.items():
-            if orphans and item["usages"]:
-                continue
-            if query not in f"{item['id']} {item['notes'] or ''} {item['rel_path']} {item['tags']} {item['status']} {item['source_adapter']}".casefold():
-                continue
-            note = (item["notes"] or "").replace("\n", " ")
             status = item["status"]
-            label = Text(item["id"] + (f" [{status}]" if status != "online" else ""),
-                         style="dim" if status != "online" else "")
-            table.add_row(item["kind"], label, catalog.fmt_size(item["size_bytes"]),
-                          len(item["usages"]), Text(note[:48]), key=key)
-        if not table.row_count:
-            self.query_one("#l-inspector", Static).update("No matching catalog items.")
+            origin = item["source_adapter"]
+            kind = item["kind"]
+            if ((orphans and item["usages"]) or (chip == "models" and kind != "model")
+                    or (chip == "datasets" and kind != "dataset") or (chip == "offline" and status != "offline")
+                    or (chip == "caches" and origin not in CACHE_NAMES)):
+                continue
+            if query not in f"{item['id']} {item['notes'] or ''} {item['rel_path']} {item['tags']} {status} {origin}".casefold():
+                continue
+            symbol, color = {"online": ("●", self.palette.success), "offline": ("○", self.palette.muted),
+                             "archived": ("◫", self.palette.warning)}.get(status, ("○", self.palette.muted))
+            cells = {
+                "type": kind.title(), "name": Text(item["id"], style="dim" if status != "online" else ""),
+                "size": _right(catalog.fmt_size(item["size_bytes"])), "status": Text(f"{symbol} {status}", style=color),
+                "origin": Text(_ORIGINS.get(origin, origin), style=self.palette.muted),
+                "refs": _right(len(item["usages"])), "notes": Text((item["notes"] or "").replace("\n", " ")[:48]),
+            }
+            if key == selected:
+                selected_row = table.row_count
+            table.add_row(*(cells[column.value] for column in table.columns), key=key)
+        if table.row_count:
+            table.move_cursor(row=selected_row)
+            if item := self.local_items.get(self._row_key("l")):
+                self._inspect_local(item)
+        else:
+            self.query_one("#l-actions").display = False
+            notice = "No matching catalog items." if self.local_items else "Your catalog is empty. Press 4 to add storage or discover caches."
+            self.query_one("#l-inspector", Static).update(Text(notice))
 
     def _inspect_local(self, item: dict):
-        lines = [item["id"], str(catalog.item_path(self.config, item)),
-                 catalog.fmt_size(item["size_bytes"]), f"Status  {item['status']} · {item['source_adapter']}"]
+        online = item["status"] == "online"
+        dataset = item["kind"] == "dataset"
+        self.query_one("#l-actions").display = True
+        open_button = self.query_one("#l-open-btn", Button)
+        open_button.label = Text("[Enter] Preview & SQL" if dataset else "[Enter] Launch / Serve")
+        open_button.disabled = not online
+        copy = self.query_one("#l-copy-btn", Button)
+        copy.label = Text("[y] Copy Python Snippet" if dataset else "[y] Copy Run Command")
+        copy.disabled = not online
+        self.query_one("#l-verify-btn", Button).display = dataset
+        self.query_one("#l-plan-btn", Button).display = not dataset
+        origin = _ORIGINS.get(item["source_adapter"], item["source_adapter"])
+        lines = [item["id"], "", f"{origin} · {item['status'].capitalize()} · {catalog.fmt_size(item['size_bytes'])}",
+                 str(catalog.item_path(self._catalog_config, item))]
         if item.get("notes"):
             lines += ["", f"Notes  {item['notes']}"]
         if item.get("source_url"):
             lines += [f"Source  {item['source_url']}"]
-        try:
-            schema = json.loads(item.get("schema_json") or "{}")
-        except ValueError:
-            schema = {}
-        lines += ["", "Cached schema", json.dumps(schema, indent=2, ensure_ascii=False),
-                  "", "Project usages"]
+        schema = _cached_schema(item)
+        if tables := schema.get("tables"):
+            lines += ["", "Cached tables"]
+            for name, metadata in list(tables.items())[:4]:
+                columns = metadata.get("columns") or metadata.get("fields") or {}
+                rows = f" · {metadata['rows']:,} rows" if isinstance(metadata.get("rows"), int) else ""
+                lines.append(f"{name} · {len(columns)} columns{rows}")
+                if columns:
+                    lines.append("  " + ", ".join(list(columns)[:8]))
+        elif schema.get("format") == "gguf":
+            context = schema.get("context_length")
+            lines += ["", "GGUF model",
+                      f"Architecture   {schema.get('architecture', 'Unknown')}",
+                      f"Native context  {f'{context:,} tokens' if isinstance(context, int) else 'Unknown'}",
+                      f"Quantization   {schema.get('quant', 'Unknown')}",
+                      f"Vision projector  {schema.get('mmproj') or 'None'}"]
+        elif schema:
+            lines += ["", "Cached schema", json.dumps(schema, indent=2, ensure_ascii=False)]
+        lines += ["", "Project references"]
         lines += [f"{ref['project']} · {ref['file_path']}:{ref['line_no']}" for ref in item["usages"]] or ["None indexed"]
         self.query_one("#l-inspector", Static).update(Text("\n".join(lines)))

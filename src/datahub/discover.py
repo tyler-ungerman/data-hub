@@ -113,7 +113,7 @@ def infer_type(path: Path) -> str:
     return "dataset"
 
 
-def cache_roots(config: Config) -> list[Root]:
+def cache_roots(config: Config, *, include_disabled: bool = False) -> list[Root]:
     home = Path.home()
     cache = Path(os.getenv("XDG_CACHE_HOME") or home / ".cache").expanduser()
     if os.name == "nt":
@@ -135,7 +135,7 @@ def cache_roots(config: Config) -> list[Root]:
     if os.name == "nt":
         roots += [(windows_cache / "LM Studio/models", "lmstudio", "model")]
     return list(dict.fromkeys(Root(path.expanduser().absolute(), adapter, adapter, kind)
-                              for path, adapter, kind in roots if config.discovery.get(adapter, True)))
+                              for path, adapter, kind in roots if include_disabled or config.discovery.get(adapter, True)))
 
 
 def _snapshot_files(path: Path, cache: Path) -> tuple[Path, ...]:
