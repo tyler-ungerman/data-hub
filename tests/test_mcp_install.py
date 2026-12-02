@@ -236,6 +236,33 @@ def test_native_add_plan_success_and_safe_fallback(layout, monkeypatch, key, sco
     assert calls == [expected]
 
 
+def test_native_codex_remove_only_when_safe(layout, monkeypatch):
+    home, project = layout
+    cfg = adapter(layout, "codex")
+    binary = str(home / "bin/codex")
+    monkeypatch.setattr(mcp.shutil, "which", lambda name: binary if name == "codex" else None)
+    original = '[mcp_servers.datahub]\ncommand = "dhub"\nargs = ["mcp"]\n'
+    path = save(cfg.path("user"), original)
+    expected = [binary, "mcp", "remove", "datahub"]
+    plan = mcp.modify_client(cfg, project, "user", "datahub", [], removing=True, dry_run=True)
+    assert plan.native_command == expected and path.read_text(encoding="utf-8") == original
+
+    def fake_run(argv, **kwargs):
+        assert argv == expected and kwargs["cwd"] == project
+        save(path, "")
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(mcp.subprocess, "run", fake_run)
+    removed = mcp.modify_client(cfg, project, "user", "datahub", [], removing=True)
+    assert removed.action == "removed" and not removed.configured
+    assert Path(removed.backup).read_text(encoding="utf-8") == original
+
+    save(path, "# Keep my notes\n" + original)
+    removed = mcp.modify_client(cfg, project, "user", "datahub", [], removing=True)
+    assert removed.action == "removed" and removed.native_command is None
+    assert path.read_text(encoding="utf-8") == "# Keep my notes\n"
+
+
 def test_opencode_toml_and_grok_formats(layout):
     home, project = layout
     path = save(home / ".config/opencode/config.toml", "# settings\n[ui]\ncolor = \"red\"\n")

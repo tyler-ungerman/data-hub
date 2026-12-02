@@ -502,11 +502,13 @@ def _native_command(adapter: ClientAdapter, scope: str, name: str, command: list
             or document.path.is_symlink()):
         return None
     # Native CLIs may reformat or add unrelated settings. Use them for a fresh
-    # file, or when Claude is removing the sole server from a dedicated file.
+    # file, or when removing the sole server from a dedicated file.
     if removing:
-        if adapter.key != "claude-code" or set(document.parsed) != {adapter.section}:
+        if set(document.parsed) != {adapter.section}:
             return None
         if set(document.parsed[adapter.section]) != {name}:
+            return None
+        if adapter.key == "codex" and "#" in document.text:
             return None
     elif document.exists:
         return None
